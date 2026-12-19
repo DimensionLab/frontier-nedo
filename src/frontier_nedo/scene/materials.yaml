@@ -1,0 +1,15 @@
+# Typical values for a first simulation; replace them with your material data.
+# young / c10 / c01 / kappa in Pa, density in kg/m^3, thickness and radius in m.
+steel:          {young: 200 GPa, poisson: 0.30, density: 7850 kg/m^3}
+aluminium:      {young: 70 GPa, poisson: 0.33, density: 2700 kg/m^3}
+abs:            {young: 2.2 GPa, poisson: 0.35, density: 1050 kg/m^3}
+pla:            {young: 3.5 GPa, poisson: 0.36, density: 1240 kg/m^3}
+nylon:          {young: 2.7 GPa, poisson: 0.39, density: 1140 kg/m^3}
+rubber:         {young: 5 MPa, poisson: 0.45, density: 1100 kg/m^3}
+silicone_shore_20: {young: 0.6 MPa, poisson: 0.45, density: 1080 kg/m^3}
+silicone_shore_40: {young: 1.5 MPa, poisson: 0.45, density: 1100 kg/m^3}
+foam:           {young: 50 kPa, poisson: 0.30, density: 50 kg/m^3}
+soft_tissue:    {young: 10 kPa, poisson: 0.45, density: 1000 kg/m^3}
+cloth:          {young: 100 kPa, poisson: 0.30, density: 300 kg/m^3, thickness: 0.5 mm}
+paper:          {young: 3 GPa, poisson: 0.30, density: 800 kg/m^3, thickness: 0.1 mm}
+cable_copper:   {young: 10 GPa, poisson: 0.34, density: 3000 kg/m^3, radius: 2 mm}

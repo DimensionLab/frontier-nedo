@@ -1,0 +1,18 @@
+schema = 1
+id = "frontier-nedo"
+kind = "solver"
+name = "Neural Deformation Optimizer"
+version = "0.1.0"
+licence = "Apache-2.0"
+data_model_version = "1.1"
+description = "Learned iterative solver for deformables: a small graph network trained on the energy, no data."
+
+[api]
+solvers = ">=1,<2"
+problems = ">=1,<2"
+
+[solvers]
+nedo = "frontier_nedo.solver:NeDO"
+
+[problems]
+nedo = "frontier_nedo.scenarios:PROBLEMS"

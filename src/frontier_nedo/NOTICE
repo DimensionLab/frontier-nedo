@@ -1,0 +1,12 @@
+The learned update rule in network.py, and the training scheme in train.py (instance pool,
+one-iteration loss, per-instance gradient normalisation, rollout-horizon curriculum), are
+adapted from:
+
+  Neural Deformable Optimizer (NeDO)
+  Jingyu Zhou, Chenyang Zhou, Junjie Cao, Miles Macklin, Anka He Chen
+  https://github.com/zhojyu/nedo
+  Licensed under the Apache License, Version 2.0 (see LICENSE-NeDO in this directory).
+
+Modifications: configurable gradient history, per-body step-scale controllers, generic
+element mixes (triangles, tetrahedra, rods), PyTorch autograd energies instead of Warp
+kernels, and a conservative per-vertex step bound in place of Divide-and-Truncate.

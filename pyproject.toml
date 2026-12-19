@@ -1,0 +1,63 @@
+[project]
+name = "frontier-nedo"
+version = "0.1.0"
+license = "Apache-2.0"
+description = "Neural Deformation Optimizer: a learned iterative solver for deformable bodies, trained on the energy without data"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+# The Frontier SDK (`frontier.solvers`) comes with the Frontier runtime this extension is
+# installed into; it is not declared here because the name `frontier` on PyPI belongs to an
+# unrelated project. `python -m frontier_plugins` checks the API range below before loading.
+dependencies = [
+  "frontier-plugins>=1,<2",
+  "torch>=2.4",
+  # scene files from meshes (frontier_nedo.scene); licences: trimesh MIT, meshio MIT,
+  # manifold3d Apache-2.0, fast-simplification MIT, scipy BSD-3-Clause, PyYAML MIT,
+  # pytetwild/fTetWild MPL-2.0 (its wheel links GMP, LGPL-3, dynamically)
+  "trimesh>=4.5",
+  "meshio>=5.3",
+  "manifold3d>=3.0",
+  "fast-simplification>=0.1",
+  "scipy>=1.13",
+  "pyyaml>=6",
+  "pytetwild>=0.4",
+]
+
+[project.optional-dependencies]
+# the float64 Newton reference (frontier_nedo.newton) uses SciPy's sparse and dense solvers
+reference = ["scipy>=1.13"]
+# STEP/IGES: OCP without its VTK bridge (Apache-2.0 bindings; OCCT LGPL-2.1 with exception)
+cad = ["cadquery-ocp-novtk>=7.8"]
+# URDF, MJCF and USD assemblies: NVIDIA Newton and Warp (Apache-2.0)
+articulated = ["newton>=1.9"]
+# USD stages: usd-core (Tomorrow Open Source Technology Licence 1.0), newton-usd-schemas (Apache-2.0)
+usd = ["usd-core>=25.8", "newton-usd-schemas>=0.9"]
+
+[project.urls]
+Source = "https://github.com/DimensionLab/frontier-nedo"
+Paper = "https://zhoujingyu.com/nedo/"
+
+[project.entry-points."frontier.plugins"]
+frontier-nedo = "frontier_nedo"
+
+[project.entry-points."frontier.solvers"]
+nedo = "frontier_nedo.solver:NeDO"
+
+[project.entry-points."frontier.problems"]
+nedo = "frontier_nedo.scenarios:PROBLEMS"
+
+[project.entry-points."frontier.examples"]
+frontier-nedo = "frontier_nedo.examples:examples"
+
+[build-system]
+requires = ["uv_build>=0.8.9,<0.9.0"]
+build-backend = "uv_build"
+
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "UP", "B", "SIM", "I"]
+
+[tool.pytest.ini_options]
+markers = ["slow: takes tens of seconds on a CPU"]
