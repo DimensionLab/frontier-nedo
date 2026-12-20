@@ -480,6 +480,27 @@ def test_untrained_step_is_finite():
     assert len(report.residuals) == 4
 
 
+def test_a_long_drift_of_the_step_length_stays_finite():
+    # a body with no free vertex: its update is zero, nothing cuts its step, and its log
+    # step length rises every iteration; at float32's exp limit (88.7) the update was
+    # inf * 0 = NaN, after about 2000 iterations (airbag dummy, substep 130)
+    from frontier_nedo.network import MAX_LOG_SCALE, History, LearnedOptimizer, MeshGraph
+
+    torch.manual_seed(0)
+    net = LearnedOptimizer().eval()
+    n = 4
+    body = torch.tensor([0, 0, 1, 1])
+    free = torch.tensor([True, True, False, False])
+    graph = MeshGraph(torch.tensor([[0, 1, 2, 3], [1, 0, 3, 2]]), n)
+    history = net.initial_history(n, 2, torch.zeros(n, 3))
+    history = History(history.gradients, history.updates, torch.tensor([-10.0, 100.0]))
+    with torch.no_grad():
+        update, log_scale = net(torch.randn(n, 3), history, free, body, 2, graph)
+    assert torch.isfinite(update).all() and torch.isfinite(log_scale).all()
+    assert float(log_scale[1]) <= MAX_LOG_SCALE
+    assert torch.equal(update[2:], torch.zeros(2, 3))
+
+
 def test_reference_step_converges():
     problem = build_problem("nedo/beam_sag", {"resolution": 6})
     state, report = reference(problem, problem.initial())

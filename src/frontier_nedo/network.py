@@ -28,6 +28,11 @@ import torch
 from torch import nn
 
 MIN_LOG_SCALE = -30.0
+#: upper bound of the per-body log step length. A body with no free vertex never has its step
+#: cut, so its log scale only drifts upward; without this cap it reaches float32's ``exp``
+#: limit (88.7) after about 2000 iterations and ``exp(log_scale) * 0`` is NaN. Trained bodies
+#: sit far below it (about -15 on the airbag dummy), so it changes no step they take.
+MAX_LOG_SCALE = 30.0
 
 
 def soft_clip(value: torch.Tensor, limit: float = 10.0) -> torch.Tensor:
@@ -269,6 +274,8 @@ class LearnedOptimizer(nn.Module):
         control = NormalizeBackward.apply(
             control[:, None], torch.arange(bodies, device=h.device), bodies
         )[:, 0]
-        log_scale = (history.log_scale.to(control.dtype) + control).clamp_min(MIN_LOG_SCALE)
+        log_scale = (history.log_scale.to(control.dtype) + control).clamp(
+            MIN_LOG_SCALE, MAX_LOG_SCALE
+        )
         update = log_scale.exp()[body, None] * direction * free[:, None].to(direction.dtype)
         return update.to(gradient.dtype), log_scale.to(history.log_scale.dtype)
