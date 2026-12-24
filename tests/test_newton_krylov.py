@@ -203,6 +203,22 @@ def test_a_step_nothing_can_finish_is_counted_as_unconverged(monkeypatch) -> Non
     assert counts["finished_direct"] == 1 and counts["unconverged"] == 1
 
 
+def test_a_step_at_the_rounding_of_its_forces_is_kept_and_counted() -> None:
+    from frontier.solvers.fallback import at_rounding, rounding
+
+    problem = COLLECTION["sheet"]({"newton_krylov": "ic0"}, torch.Generator())
+    s = _start(problem)
+    step = problem.begin(s)
+    out = problem.converge(step.start, step, max_iter=60, tolerance=1e-300)  # out of reach
+    assert out is not None
+    x, _, trace = out
+    assert trace[-1] > 1e-300 and at_rounding(trace[-1], rounding(problem, x, step))
+    counts = problem.reference_lineage()["counts"]
+    assert counts["kept_at_rounding"] == 1
+    assert counts["finished_direct"] == 0 and counts["unconverged"] == 0
+    assert torch.allclose(x, _reference(), atol=1e-8)
+
+
 def test_settings_are_checked() -> None:
     assert NewtonKrylov.parse(True) == NewtonKrylov("ic0")
     for value, match in (

@@ -19,9 +19,11 @@ package, or on a Frontier server where it is not installed for the user, the opt
 
 A direction the Newton rejects is replaced by the direct solve and counted (``fallbacks``). A step
 that gets stuck above the tolerance goes on with direct solves and is counted
-(``finished_direct``), and once more (``unconverged``) if it stays above. Where a problem has
-several equilibria, the path, and so the end state, can differ. :func:`lineage` gives the settings
-and the running counts for the run's verification report.
+(``finished_direct``), and once more (``unconverged``) if it stays above. A step above the
+tolerance at the rounding of its forces, which no solver gets below, is kept and counted
+(``kept_at_rounding``). Where a problem has several equilibria, the path, and so the end state,
+can differ. :func:`lineage` gives the settings and the running counts for the run's
+verification report.
 """
 
 from __future__ import annotations
@@ -134,6 +136,7 @@ class Tally(list[dict[str, Any]]):
             "fallbacks": 0,
             "finished_direct": 0,
             "unconverged": 0,
+            "kept_at_rounding": 0,
             "negative_curvature": 0,
             "shifted": 0,
             "setup_seconds": 0.0,
@@ -142,7 +145,10 @@ class Tally(list[dict[str, Any]]):
 
     def append(self, record: dict[str, Any]) -> None:  # noqa: D102 - list API
         t = self.totals
-        if "finished_direct" in record:  # a step, not an iteration
+        if "kept_at_rounding" in record:  # a step, not an iteration
+            t["kept_at_rounding"] += 1
+            return
+        if "finished_direct" in record:  # also a step
             t["finished_direct"] += 1
             t["unconverged"] += bool(record["unconverged"])
             return

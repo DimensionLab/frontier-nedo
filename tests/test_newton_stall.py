@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Newton's stall rule: a residual plateau with falling energy is progress; a solve whose
-line search only finds round-off still stops."""
+line search only finds round-off still stops. And the line search itself: where the energy
+cannot resolve a step, the residual decides."""
 
 from __future__ import annotations
 
@@ -9,7 +10,7 @@ import torch
 from frontier_nedo import Problem
 from frontier_nedo.energy import StepContext
 from frontier_nedo.mesh import Body, Scene
-from frontier_nedo.newton import newton
+from frontier_nedo.newton import ROUNDOFF, energy_rounding, newton
 
 F64 = torch.float64
 
@@ -63,3 +64,42 @@ def test_newton_still_stops_at_the_round_off_floor() -> None:
     (x, used, trace), r0 = _run(_Wells(a=10.0), heights, rtol=0.0, max_iter=500)
     assert used < 80
     assert trace[-1] <= 1e-12 * r0
+
+
+class _TautChain:
+    """Stiff prestretched springs between neighbours and a load, less ``stored``: with that
+    set to nearly all of it, the net potential is small and its rounding that of large terms."""
+
+    name = "taut"
+
+    def __init__(self, rest: torch.Tensor, k: float = 1e10, stretch: float = 1e-3) -> None:
+        length = (rest[1:] - rest[:-1]).norm(dim=-1)
+        self.k, self.l0, self.stored = k, length / (1.0 + stretch), 0.0
+
+    def energy(self, x: torch.Tensor, ctx: StepContext) -> torch.Tensor:
+        stretch = (x[1:] - x[:-1]).norm(dim=-1) - self.l0
+        return 0.5 * self.k * stretch.square().sum() - 1e4 * x[1:-1, 2].sum() - self.stored
+
+
+def test_the_residual_decides_where_the_energy_cannot() -> None:
+    n = 12
+    line = torch.linspace(0.0, 1.0, n, dtype=F64)
+    pts = torch.stack((line, 0.3 * line, 0.1 * line), -1)
+    pinned = torch.zeros(n, dtype=torch.bool)
+    pinned[[0, -1]] = True
+    chain = _TautChain(pts)
+    scene = Scene([Body("chain", pts, pinned=pinned, density=1e-6)])
+    p = Problem("taut", scene, [chain], dt=1.0, steps=1, gravity=(0.0, 0.0, 0.0),
+                quasi_static=True, meta={"reference": "newton"})  # fmt: skip
+    step = p.begin(p.initial())
+    solution, _, _ = newton(p, step.start, step)
+    chain.stored = float(p.energy(solution, step)) + 1e-3
+    rounding = energy_rounding(p, solution, step)
+    assert rounding > 100 * ROUNDOFF * abs(float(p.energy(solution, step)))
+    for seed in range(20):
+        noise = torch.randn(n, 3, dtype=F64, generator=torch.Generator().manual_seed(seed))
+        x = solution + 1e-11 * noise.masked_fill(pinned[:, None], 0.0)
+        start = float(p.gradient(x, step).norm())
+        # the full Newton step solves it; a line search on the energy cuts it at random
+        _, used, trace = newton(p, x, step, tolerance=1e-2 * start)
+        assert used == 1 and trace[-1] <= 1e-2 * start

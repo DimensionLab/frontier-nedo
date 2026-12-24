@@ -95,7 +95,8 @@ params:
 
 Check the residual in the report. A step that gets stuck above the tolerance goes on with direct
 solves: `problem.reference_lineage()` counts it as `finished_direct`, and as `unconverged` if it stays
-above. Where a problem has several equilibria, the path, and so the end state, can differ. `preconditioner: learned` is a separate package. Write to
+above. A tolerance below what float64 forces resolve cannot be met. A step that ends at that rounding
+is kept and counted as `kept_at_rounding`. Where a problem has several equilibria, the path, and so the end state, can differ. `preconditioner: learned` is a separate package. Write to
 hello@dimensionlab.org for access. Without it the option stops with that message.
 
 ### Stiff sheets that bend without stretching: `nedo-sheet`

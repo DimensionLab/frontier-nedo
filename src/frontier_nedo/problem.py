@@ -29,6 +29,7 @@ from frontier.solvers import (
     precise,
 )
 from frontier.solvers import Problem as BaseProblem
+from frontier.solvers.fallback import at_rounding, reachable, rounding
 from frontier.solvers.problem import VTK_LINE, VTK_TETRA, VTK_TRIANGLE
 from frontier.solvers.run import limit
 
@@ -528,8 +529,11 @@ class Problem(BaseProblem):
         ``newton_tolerance`` or ``tolerance`` if smaller. ``meta["reference"] = "newton"``
         uses :mod:`.newton` (element tangents for solids, a dense Hessian otherwise).
 
-        A step that an iterative linear solve (:func:`.krylov.krylov`) leaves above the
-        tolerance goes on with direct solves and is counted in ``newton_stats``."""
+        With an iterative linear solve (:func:`.krylov.krylov`) a step aims for no less than
+        its forces resolve in float64 (:func:`frontier.solvers.fallback.reachable`). One that
+        ends above ``tolerance`` at that rounding is kept and counted in ``newton_stats``
+        (``kept_at_rounding``); one that stops above it goes on with direct solves and is
+        counted too (``finished_direct``)."""
         newton: Any
         if self.newton_reference:
             from .rod_newton import newton
@@ -541,17 +545,23 @@ class Problem(BaseProblem):
             limit = 60
         else:
             return None
-        limits = {"tolerance": tolerance, "max_iter": min(max_iter, limit)}
+        finish = getattr(self.newton_inner, "finish", False)
+        noise = rounding(self, x, step) if finish else 0.0
+        limits = {"tolerance": reachable(tolerance, noise), "max_iter": min(max_iter, limit)}
         x, used, trace = newton(
             self, x, step, inner=self.newton_inner, stats=self.newton_stats, **limits
         )
-        if not trace or trace[-1] <= tolerance or not getattr(self.newton_inner, "finish", False):
+        if not finish or not trace or trace[-1] <= tolerance:
             return x, used, trace
-        x, more, rest = newton(self, x, step, **limits)
+        record: dict[str, Any] = {"kept_at_rounding": True}
+        if not at_rounding(trace[-1], noise):
+            x, more, rest = newton(self, x, step, **limits)
+            used, trace = used + more, trace + rest
+            above = trace[-1] > tolerance and not at_rounding(trace[-1], noise)
+            record = {"finished_direct": True, "unconverged": above}
         if self.newton_stats is not None:
-            above = not (rest or trace)[-1] <= tolerance
-            self.newton_stats.append({"finished_direct": True, "unconverged": above})
-        return x, used + more, trace + rest
+            self.newton_stats.append(record)
+        return x, used, trace
 
     def diverged(self, x: torch.Tensor) -> bool:
         if not bool(torch.isfinite(x).all()):
