@@ -10,6 +10,7 @@ other between detections (a conservative displacement bound).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import torch
@@ -283,6 +284,14 @@ def smooth_norm(s: torch.Tensor, eps: float) -> torch.Tensor:
     return torch.where(s < eps, s.square() / eps - s**3 / (3 * eps**2), s - eps / 3)
 
 
+#: distance, normal and nearest obstacle of points, for contacts whose points need no
+#: derivative. An installed accelerator replaces it; None means: evaluate with tensors
+Nearest = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+nearest_obstacle: list[
+    Callable[[ObstacleContact, torch.Tensor, StepContext], Nearest | None]
+] = []
+
+
 class ObstacleContact:
     """Cubic penalty and lagged friction between selected vertices and rigid obstacles.
 
@@ -313,10 +322,21 @@ class ObstacleContact:
         """Rest positions of the contact vertices when the unknowns are displacements."""
         return None if ctx.origin is None else ctx.origin[self.vertices]
 
+    def nearest(self, p: torch.Tensor, ctx: StepContext) -> Nearest | None:
+        """Distance, unit normal and index of the nearest obstacle for contact points ``p`` at
+        the end of the step from an accelerator, or None when none takes them."""
+        for find in nearest_obstacle:
+            found = find(self, p, ctx)
+            if found is not None:
+                return found
+        return None
+
     def distances(self, x: torch.Tensor, ctx: StepContext, previous: bool = False) -> torch.Tensor:
         p = x[self.vertices]
         if not self.obstacles:
             return p.new_full((p.shape[0],), float("inf"))
+        if not previous and (found := self.nearest(p, ctx)) is not None:
+            return found[0]
         base = self.base(ctx)
         return torch.stack([o.sdf(p, ctx, previous, base) for o in self.obstacles]).min(0).values
 
@@ -324,13 +344,18 @@ class ObstacleContact:
         """Freeze normal loads and normals at ``x`` for this iteration window's friction."""
         if not frictional(self.mu) or not self.obstacles:
             return
-        p = x[self.vertices].detach().requires_grad_(True)
+        p = x[self.vertices].detach()
         base = self.base(ctx)
-        with torch.enable_grad():
-            d = torch.stack([o.sdf(p, ctx, base=base) for o in self.obstacles])
-            nearest = d.argmin(0)
-            dmin = d.gather(0, nearest[None]).squeeze(0)
-            (n,) = torch.autograd.grad(dmin.sum(), p)
+        found = self.nearest(p, ctx)
+        if found is not None:
+            dmin, n, nearest = found
+        else:
+            p.requires_grad_(True)
+            with torch.enable_grad():
+                d = torch.stack([o.sdf(p, ctx, base=base) for o in self.obstacles])
+                nearest = d.argmin(0)
+                dmin = d.gather(0, nearest[None]).squeeze(0)
+                (n,) = torch.autograd.grad(dmin.sum(), p)
         load = 3 * self.k * (self.r - dmin.detach()).clamp_min(0).square()
         ctx.lagged[f"{self.name}/load"] = load
         ctx.lagged[f"{self.name}/normal"] = torch.nn.functional.normalize(n, dim=-1)
