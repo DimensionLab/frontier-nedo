@@ -11,6 +11,7 @@ and the viewer materials (:data:`LOOKS`), in line with the Frontier showcase ren
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -23,6 +24,7 @@ from frontier.examples import ExampleSpec, Level, ModelRef, Param, Rollout
 from frontier.examples.capture import Out, Stepper, capture, device
 from frontier.solvers import Acceptance, Attachment, Fallback, Problem, build_problem, solve
 
+from .accuracy import Bound, Recorder, asked, measure, reference_run
 from .motion import MovingObstacle
 from .solver import NeDO
 
@@ -229,15 +231,18 @@ def run_problem(
     prepare: Callable[[Problem], Any] | None = None,
     only: Callable[[Problem], Mapping[str, Sequence[int]]] | None = None,
     clip: float | None = None,
+    bound: Bound | None = None,
 ) -> Rollout:
     """Build ``problem`` with ``problem_params`` and the level's parameters on the examples
     device, run it with ``stepper(model)`` (the spec's shipped model) and capture the
     rollout. ``prepare(problem)`` may return the start state (default: the problem's);
     ``only(problem)`` names the unknowns drawn per rod body and ``clip`` clamps large
-    obstacles to the bodies' surroundings (see :func:`frontier.examples.capture.capture`)."""
+    obstacles to the bodies' surroundings (see :func:`frontier.examples.capture.capture`).
+    ``bound`` is how far a whole run may be from the reference trajectory; a run that is about
+    to be published is measured against it (:mod:`frontier_nedo.accuracy`)."""
     if _PLANNING.get():
         options = {"every": every, "hide": tuple(hide), "seed": seed, "prepare": prepare,
-                   "only": only, "clip": clip}  # fmt: skip
+                   "only": only, "clip": clip, "bound": bound}  # fmt: skip
         values = {**dict(problem_params), **dict(level.params)}
         return Plan(problem, values, stepper, list(fields), list(signals), options)  # type: ignore[return-value]
     if spec.model is None:
@@ -247,10 +252,13 @@ def run_problem(
     built = build_problem(problem, values, torch.Generator().manual_seed(seed), dev)
     model = load_model(spec.model).to(dev)
     state = prepare(built) if prepare is not None else None
+    drawn = only(built) if only is not None else None
+    step = stepper(model)
+    recorder = Recorder(step, built, state) if bound is not None and asked() else None
     with torch.no_grad():
-        return capture(
+        rollout = capture(
             built,
-            stepper(model),
+            recorder or step,
             spec=spec,
             params=params,
             level=level,
@@ -261,9 +269,33 @@ def run_problem(
             state=state,
             attachment_points=obstacle_points(built),
             hide=hide,
-            only=only(built) if only is not None else None,
+            only=drawn,
             clip_obstacles=clip,
         )
+    if recorder is not None and bound is not None:
+        t0 = time.perf_counter()
+        fresh = build_problem(problem, values, torch.Generator().manual_seed(seed), "cpu")
+        start = prepare(fresh) if prepare is not None else None
+        rollout.meta["accuracy"] = {
+            **measure(
+                np.stack(recorder.run),
+                reference_run(fresh, problem, values, start, covered(bound, fresh)),
+                bound,
+                drawn_points(drawn),
+            ),
+            "measured_in_s": time.perf_counter() - t0,
+        }
+    return rollout
+
+
+def covered(bound: Bound, problem: Problem) -> int | None:
+    """The steps a bound covers when that is not the whole run."""
+    return None if bound.until_s is None else bound.steps(problem)
+
+
+def drawn_points(only: Mapping[str, Sequence[int]] | None) -> list[int] | None:
+    """The unknowns a rod example draws (``only`` of :func:`run_problem`), or ``None`` for all."""
+    return None if only is None else sorted({int(i) for rows in only.values() for i in rows})
 
 
 # -- sheet drape ---------------------------------------------------------------------------
@@ -294,8 +326,18 @@ def _drape(
             # triangles cut up to 2.9 mm into the ball (also in the float64 reference)
             "surface_samples": 3,
         },
-        # learned only, as measured: error p90 0.3 mm against the 2 mm bound at ratio 0.3-0.6
+        # learned only: error of a single step p90 0.3 mm against the 2 mm bound at ratio 0.3-0.6
         stepper=lambda model: learned_step(model, 10),
+        # from 0.14 s on, as the sheet lands, the errors add up to 125 mm (medium) and 165 mm
+        # (coarse); 300 updates per step still leave 111 mm. It is the model's error: the
+        # float64 reference, started off by 1e-9 m, stays within 1.5 mm of itself
+        bound=Bound(
+            5.0,
+            until_s=0.14,
+            note="Once the sheet lands, do not trust the folds shown here: they lie up to 165 mm "
+            "from the reference solver's. This is an error of the model. The reference repeats "
+            "its own folds within 1.5 mm.",
+        ),
         fields=[
             Out("displacement", "mm", scale=1e3),
             Out("max_stretch", ""),

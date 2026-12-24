@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import gzip
 import json
+import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -34,7 +35,7 @@ import torch
 from frontier.examples import ExampleSpec, Level, WebExport, write_web
 from frontier.examples.capture import _bodies, capture, frame_limit
 
-from .examples import Plan, load_model, obstacle_points, plan_of
+from .examples import Plan, covered, drawn_points, load_model, obstacle_points, plan_of
 from .motion import MovingObstacle
 from .problem import POSE, Problem, RuntimeParam, _clean
 
@@ -193,6 +194,7 @@ def export_level(spec: ExampleSpec, level: Level, out: Path, setup: WebSetup) ->
         (out / extra).unlink(missing_ok=True)
     gz = _gzip_siblings(out)
     ver = manifest["verification"]
+    accuracy = _accuracy(spec, level, plan, out, int(web["steps"]))
     return {
         "frames": web["frames"],
         "steps": web["steps"],
@@ -208,7 +210,37 @@ def export_level(spec: ExampleSpec, level: Level, out: Path, setup: WebSetup) ->
         "ort_ms_per_step": ver["timing"]["ort_ms_per_step"],
         "iterations_per_step": ver["iterations"]["per_step_mean"],
         **({"note": setup.note} if setup.note else {}),
+        "accuracy": accuracy,
     }
+
+
+def _accuracy(
+    spec: ExampleSpec, level: Level, plan: Plan, bundle: Path, steps: int
+) -> dict[str, Any]:
+    """The exported graphs run as the page runs them, over the whole example at its default
+    inputs, against the reference trajectory. ``bake`` refuses the level when this is over the
+    example's bound; exports by other callers get a warning here."""
+    from .accuracy import browser_run, measure, reference_run
+
+    bound = plan.options.get("bound")
+    if bound is None:
+        raise ValueError(f"example {spec.id} states no bound on its distance to the reference")
+    problem = cast(Problem, plan.build())
+    prepare, only = plan.options.get("prepare"), plan.options.get("only")
+    start = prepare(problem) if prepare is not None else None
+    found = measure(
+        browser_run(bundle, steps),
+        reference_run(problem, plan.problem, plan.values, start, covered(bound, problem)),
+        bound,
+        drawn_points(only(problem) if only is not None else None),
+    )
+    if not found["error_mm"] <= bound.mm:
+        print(
+            f"WARNING: {spec.id}, level {level.name}: the browser's run is up to "
+            f"{found['error_mm']:.3g} mm from the reference, the bound is {bound.mm:g} mm",
+            file=sys.stderr,
+        )
+    return found
 
 
 def _template(
