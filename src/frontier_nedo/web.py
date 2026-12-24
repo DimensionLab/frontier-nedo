@@ -56,6 +56,9 @@ class WebSetup:
     schedule is affine in it). The other inputs stay at their defaults in the browser.
     ``iterations``, ``fallback``, ``fallback_iterations``: the learned step's settings when
     they are not those of the example's own :func:`~frontier_nedo.examples.learned_step`.
+    ``target_ratio``: the learned updates stop once the residual is this share of the step's
+    first one. ``note``: one line for the page on what the browser's step does and how close
+    it stays to the reference.
     """
 
     levels: tuple[str, ...]
@@ -65,6 +68,7 @@ class WebSetup:
     fallback: float | None = None
     fallback_iterations: int | None = None
     target_ratio: float = 1e-2
+    note: str = ""
     verify_steps: int = 12
 
     def export(self) -> WebExport:
@@ -203,6 +207,7 @@ def export_level(spec: ExampleSpec, level: Level, out: Path, setup: WebSetup) ->
         },
         "ort_ms_per_step": ver["timing"]["ort_ms_per_step"],
         "iterations_per_step": ver["iterations"]["per_step_mean"],
+        **({"note": setup.note} if setup.note else {}),
     }
 
 
