@@ -126,6 +126,7 @@ class SurfacePressureLoad:
 
     name = "pressure"
     displacement = True  # -f . x: the gradient is the same in either form
+    load = True  # an applied force: counts in the step's load scale
 
     def __init__(
         self,

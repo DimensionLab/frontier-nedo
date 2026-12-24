@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """The inner linear solve of the Newton references, as a hook.
 
-Every Newton iteration of :mod:`.newton` and :mod:`.rod_newton` solves ``H d = -g`` on the
-free unknowns. By default the tangent is assembled and factorised (with a diagonal shift when
-it is not positive). An :data:`InnerSolve` replaces that solve: it receives a
-:class:`NewtonSystem`, which offers Hessian-vector products and, on request, the assembled
-tangent, and returns a direction with its own counters (Krylov iterations, preconditioner
-set-up time). Newton keeps its line search. A direction that is not finite or does not
-descend is replaced by the default solve and counted as ``inner_rejected``, so an inner solve
-can make Newton faster or slower but never stop it converging.
+Every Newton iteration of :mod:`.newton` and :mod:`.rod_newton` solves ``H d = -g`` on the free
+unknowns. By default the tangent is assembled and factorised (with a diagonal shift when it is
+not positive). An :data:`InnerSolve` replaces that solve: it receives a :class:`NewtonSystem`,
+which offers Hessian-vector products and, on request, the assembled tangent, and returns a
+direction with its own counters (iterations, set-up time). Newton keeps its line search. A
+direction that is not finite or does not descend is replaced by the default solve and counted
+as ``inner_rejected``, so an inner solve can make Newton faster or slower but never stop it
+converging.
 
 A problem opts in with ``problem.newton_inner = solve``; ``problem.newton_stats = []``
 collects one record per Newton iteration.

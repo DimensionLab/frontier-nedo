@@ -6,7 +6,8 @@ scenarios:
   - {name: sheet_drape, weight: 1.0}
   - {name: beam_sag, weight: 1.0}
   - {name: cable_hang, weight: 1.0}
-network: {width: 96, depth: 1, history: 1}
+# the shipped model is one block without pooling; new networks default to depth 2, pool on
+network: {width: 96, depth: 1, history: 1, pool: false}
 train:
   steps: 30000
   batch_size: 8

@@ -476,7 +476,9 @@ class SolidHyperelastic:
     Lamé pair ``(mu, lam - mu)``, so use ``stable_lame(young, nu)``. Zero energy at rest.
     ``model='mooney_rivlin'``: ``c10 (I1b - 3) + c01 (I2b - 3) + kappa/2 (J - 1)^2`` with
     isochoric invariants; ``mu = 2 (c10 + c01)``. ``scale`` (T,) multiplies stiffness per
-    tet (stiffness grading, SIMP densities, damaged elements).
+    tet (stiffness grading, SIMP densities, damaged elements). ``stretch_limit``: the largest
+    principal stretch the material is meant for; a rollout beyond it is refused
+    (``Problem.refused``).
     """
 
     name = "solid"
@@ -494,7 +496,9 @@ class SolidHyperelastic:
         c01: float = 0.0,
         kappa: float = 0.0,
         scale: torch.Tensor | None = None,
+        stretch_limit: float | None = None,
     ) -> None:
+        self.stretch_limit = stretch_limit
         rest = scene.rest
         c = rest[tets]
         dm = (c[:, 1:] - c[:, :1]).transpose(1, 2)
@@ -762,6 +766,7 @@ class FrameAcceleration:
 
     name = "frame_acceleration"
     displacement = True  # x - x_prev is the same in either form
+    load = True
 
     def __init__(
         self,
@@ -796,6 +801,7 @@ class EnclosedGas:
 
     name = "gas"
     displacement = True
+    load = True  # the gas pressure drives the cushion
 
     def __init__(
         self,
@@ -848,6 +854,7 @@ class PointLoads:
 
     name = "loads"
     displacement = True  # linear: the gradient is the same in either form
+    load = True  # an applied force: counts in the step's load scale
 
     def __init__(self, vertices: torch.Tensor, force: torch.Tensor) -> None:
         self.vertices, self.force = vertices, force  # force: (V, 3) N, or control 'loads'

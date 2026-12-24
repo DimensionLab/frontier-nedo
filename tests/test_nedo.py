@@ -465,8 +465,10 @@ def test_scenarios_build(name, params):
         build_problem("nedo/no_such_scenario")
 
 
-def test_parameter_count_is_about_110k():
-    assert NeDO().parameter_count() == 113380
+def test_parameter_counts():
+    # the network of the shipped models (one block, no pooling) and the default since
+    assert NeDO(depth=1, pool=False).parameter_count() == 113380
+    assert NeDO().parameter_count() == 234532
 
 
 def test_untrained_step_is_finite():
@@ -519,7 +521,7 @@ def test_old_checkpoints_load():
 
 def test_short_training_reduces_the_residual():
     torch.manual_seed(0)
-    solver = NeDO(width=32)
+    solver = NeDO(width=32, depth=1, pool=False)
     problem = build_problem("nedo/beam_sag", {"resolution": 6})
 
     def ratio() -> float:
@@ -556,11 +558,25 @@ def test_describe_names_inputs_stages_and_outputs():
 
 def test_pooled_network_parameter_count():
     """At width 89 the pooled network is within 0.3 % of the default parameter count."""
-    assert NeDO(width=89, pool=True).parameter_count() == 113657
-    assert NeDO(pool=True).config() == {
+    assert NeDO(width=89, depth=1, pool=True).parameter_count() == 113657
+    assert NeDO(depth=1, pool=True).config() == {
         "width": 96, "depth": 1, "history": 1, "initial_scale": 1e-4, "pool": True, "cells": 6,
     }  # fmt: skip
-    assert "pool" not in NeDO().config()  # existing model cards are unchanged
+
+
+def test_new_networks_pool_with_two_blocks_and_old_specs_rebuild_as_trained():
+    net = NeDO()
+    assert net.config()["depth"] == 2 and net.config()["pool"] is True
+    # the spec every card had before the defaults changed: initial_scale named, pool not
+    old = {"width": 96, "depth": 1, "history": 1, "initial_scale": 1e-4}
+    legacy = NeDO(**old)
+    assert legacy.config()["pool"] is False and legacy.parameter_count() < net.parameter_count()
+    # a checkpoint of another architecture loads into a default instance
+    fresh = NeDO()
+    fresh.load_state_dict(legacy.state_dict())
+    assert fresh.config() == legacy.config()
+    for a, b in zip(fresh.parameters(), legacy.parameters(), strict=True):
+        assert torch.equal(a, b)
 
 
 def test_voxel_clusters_split_each_body():
@@ -593,7 +609,7 @@ def test_pooled_step_is_finite_and_needs_levels():
 
 def test_pooled_short_training_reduces_the_residual():
     torch.manual_seed(0)
-    solver = NeDO(width=32, pool=True)
+    solver = NeDO(width=32, depth=1, pool=True)
     problem = build_problem("nedo/beam_sag", {"resolution": 6})
 
     def ratio() -> float:

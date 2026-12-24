@@ -215,15 +215,14 @@ class LearnedOptimizer(nn.Module):
         nn.init.constant_(scale_out.bias, math.log(3.0))
 
     def spec(self) -> dict[str, float | int | bool]:
-        spec: dict[str, float | int | bool] = {
+        return {
             "width": self.width,
             "depth": self.depth,
             "history": self.history,
             "initial_scale": self.initial_scale,
+            "pool": self.pool,
+            "cells": self.cells,
         }
-        if self.pool:
-            spec.update(pool=True, cells=self.cells)
-        return spec
 
     def initial_history(self, n: int, bodies: int, like: torch.Tensor) -> History:
         return History.zeros(n, bodies, self.history, self.initial_scale, like)

@@ -33,16 +33,32 @@ from frontier.solvers.problem import VTK_LINE, VTK_TETRA, VTK_TRIANGLE
 from frontier.solvers.run import limit
 
 from .contact import Obstacle, ObstacleContact, PairContact
-from .energy import Inertia, StepContext, Term, positions, reads_displacements
+from .energy import (
+    Inertia,
+    SolidHyperelastic,
+    StepContext,
+    Term,
+    det3,
+    positions,
+    reads_displacements,
+)
 from .mesh import Scene
 from .motion import MovingObstacle, RigidMotion
 
 Controls = Callable[[float], dict[str, Any]]
 
 GAMMA = 0.9  # fraction of the contact clearance one update may use
+#: a solid element below this fraction of its volume at rest is crushed (:meth:`Problem.refused`)
+CRUSHED = 0.1
+#: seed of the rounding perturbation of :meth:`Problem.precision_floor` (fixed, so a step's
+#: floor does not change between calls)
+ROUNDING_SEED = 1729
 #: pinned vertices that do not move as one translation (a clip on a door) become one input
 #: triple each, up to this many; more keep the translation of their mean
 PINNED_ROWS_MAX = 64
+#: candidate pairs per pair contact an exported step keeps when it holds all of them
+#: (frontier-deploy lists detected pairs above it: ``ALL_CANDIDATES_MAX``)
+MAX_EXPORT_PAIRS = 250_000
 #: entries of a rigid motion's pose inputs: R row by row, then the translation
 POSE = (*(f"r{i}{j}" for i in range(3) for j in range(3)), "sx", "sy", "sz")
 
@@ -320,8 +336,100 @@ class Problem(BaseProblem):
                 total = total + term.energy(*points)
         return total
 
+
     def bound(self, x: torch.Tensor, step: Step) -> torch.Tensor | None:
         return self._bound(x, self.context(step)) if self.has_contact else None
+
+    # -- training episodes: the schedule on another clock -----------------------------------
+
+    def retime(self, clock: Callable[[float], float]) -> Problem:
+        """Run the problem's schedule on ``clock``: at time ``t`` the controls, the pinned
+        targets and the rigid motions take the values of the schedule at ``clock(t)``. A
+        clock ``min(t / k, t_hold)`` loads ``k`` times slower and holds the load from
+        ``t_hold`` on (training episodes, :func:`episode_clock`). Pinned targets and
+        controls that follow a rigid motion are retimed once, not twice."""
+        inside = [0]
+
+        def outer(fn: Callable[[float], Any]) -> Callable[[float], Any]:
+            def warped(t: float) -> Any:
+                inside[0] += 1
+                try:
+                    return fn(clock(t))
+                finally:
+                    inside[0] -= 1
+
+            return warped
+
+        def inner(fn: Callable[[float], Any]) -> Callable[[float], Any]:
+            return lambda t: fn(t if inside[0] else clock(t))
+
+        if self.pinned_targets is not None:
+            self.pinned_targets = outer(self.pinned_targets)
+        if self.controls is not None:
+            self.controls = outer(self.controls)
+        for motion in self.motions().values():
+            motion.fn = inner(motion.fn)
+        return self
+
+    # -- acceptance: what a residual is measured against ---------------------------------------
+
+    def load_terms(self) -> list[Any]:
+        """Terms that apply a load (``load = True`` on the term: pressure, point loads, gas,
+        frame acceleration)."""
+        return [t for t in self.terms if getattr(t, "load", False)]
+
+    def term_gradient(self, term: Any, x: torch.Tensor, step: Step) -> torch.Tensor:
+        """Gradient of one term at ``x`` as :meth:`energy` evaluates it; pinned rows zero."""
+        ctx = self.context(step)
+        with torch.enable_grad():
+            xr = x.detach().requires_grad_(True)
+            e = (
+                term.energy(xr, ctx)
+                if self._reads_unknowns(term, ctx)
+                else term.energy(*self.absolute(xr, ctx))
+            )
+            if not e.requires_grad:
+                return torch.zeros_like(x)
+            (g,) = torch.autograd.grad(e, xr)
+        return g.masked_fill(~self.free[:, None].to(g.device), 0.0)
+
+    @staticmethod
+    def _reads_unknowns(term: Any, ctx: StepContext) -> bool:
+        return ctx.origin is None or reads_displacements(term)
+
+    def load_scale(self, x: torch.Tensor, step: Step) -> float | None:
+        """The external forces of the step over the free vertices (N): the weight (gravity
+        times the lumped masses) and the forces of the load terms at ``x``, combined as
+        ``sqrt(|weight|^2 + |loads|^2)`` so they cannot cancel. The inertial force of the
+        step is in its start residual, which the acceptance scale also takes. None when the
+        step carries no external force."""
+        free = self.free.to(x.device)
+        g = torch.tensor(self.gravity, dtype=torch.float64).norm()
+        weight = float(g) * float(self.scene.mass.cpu().double()[free.cpu()].square().sum().sqrt())
+        loads = self.load_terms()
+        applied = 0.0
+        if loads:
+            total = sum((self.term_gradient(t, x, step) for t in loads), torch.zeros_like(x))
+            applied = float(total.cpu().double().norm())
+        scale = (weight**2 + applied**2) ** 0.5
+        return scale if scale > 0 else None
+
+    def precision_floor(self, x: torch.Tensor, step: Step) -> float:
+        """The rounding floor of the gradient at ``x`` in its precision: the change of the
+        gradient when every free unknown moves by its own rounding error (machine epsilon
+        times its magnitude, random signs). Stiff terms turn the rounding of the unknowns
+        into force; this measures it with one extra gradient. On membranes, rods and solids
+        it is 3 to 4 times the float32 gradient at the float64 solution
+        (:func:`.precision.floor`), see ``tests/test_acceptance.py``. Zero in float64, where
+        it is far below any ratio a learned step is asked for."""
+        if x.dtype == torch.float64:
+            return 0.0
+        gen = torch.Generator().manual_seed(ROUNDING_SEED)
+        sign = torch.randint(0, 2, x.shape, generator=gen).to(x) * 2 - 1
+        free = self.free.to(x.device)[:, None]
+        delta = sign * torch.finfo(x.dtype).eps * x.abs() * free
+        change = self.gradient(x + delta, step) - self.gradient(x, step)
+        return float(change.cpu().double().norm())
 
     def moved(self, x: torch.Tensor, step: Step) -> bool:
         """Re-detect candidate pairs and re-lag friction once anything moved rq/8."""
@@ -373,7 +481,7 @@ class Problem(BaseProblem):
         out: dict[str, torch.Tensor] = {}
         for name, load in named.items():
             shape = load.load_shape(step.start, ctx).detach()
-            out[name] = load.face_pressure(shape, ctx).detach().double().cpu()
+            out[name] = load.face_pressure(shape, ctx).detach().cpu().double()
         return out
 
     def reference_runtime(self) -> dict[str, Any]:
@@ -442,6 +550,40 @@ class Problem(BaseProblem):
         extent = float((rest.max(0).values - rest.min(0).values).norm())
         return float((x - rest).norm(dim=-1).max()) > 50.0 * max(extent, 1e-3)
 
+    def refused(self, x: torch.Tensor) -> str:
+        """Also refuses solids with crushed elements: a volume below :data:`CRUSHED` of the
+        element's own at rest, or negative (turned inside out), and a solid stretched past its
+        material's ``stretch_limit`` when it has one. A stable Neo-Hookean solid carries both
+        with finite forces, so a step's force test passes them, and so does a converged
+        solution."""
+        reason = super().refused(x)
+        if reason:
+            return reason
+        at = self.positions(x.detach())
+        for term in self.terms:
+            if not isinstance(term, SolidHyperelastic) or not term.tets.numel():
+                continue
+            f = term.deformation(at.double())
+            ratio = det3(f)
+            bad = ratio < CRUSHED
+            if bool(bad.any()):
+                worst = int(ratio.argmin())
+                body = self.scene.bodies[int(self.scene.body_id[term.tets[worst, 0]])].name
+                return (
+                    f"{int(bad.sum())} of {ratio.numel()} solid elements crushed or inverted, the "
+                    f"worst in {body} at {float(ratio[worst]):.2f} of its volume at rest"
+                )
+            if term.stretch_limit is not None:
+                stretch = torch.linalg.matrix_norm(f, 2)  # the largest principal stretch
+                worst = int(stretch.argmax())
+                if float(stretch[worst]) > term.stretch_limit:
+                    body = self.scene.bodies[int(self.scene.body_id[term.tets[worst, 0]])].name
+                    return (
+                        f"{body} is stretched to {float(stretch[worst]):.2f} times its length at "
+                        f"rest, its material's limit is {term.stretch_limit:g}"
+                    )
+        return ""
+
     def fields(self, x: torch.Tensor, step: Step) -> dict[str, torch.Tensor]:
         x, ctx = self.absolute(x, self._context_at(step))
         out: dict[str, torch.Tensor] = {}
@@ -497,12 +639,12 @@ class Problem(BaseProblem):
         out: dict[str, float] = {}
         if self._pinned_any and self._pinned_rows():
             assert self.pinned_targets is not None
-            pts = self.pinned_targets(t).detach().double().cpu()
+            pts = self.pinned_targets(t).detach().cpu().double()
             for k in range(pts.shape[0]):
                 out.update({f"pinned_{k}_{a}": float(pts[k, i]) for i, a in enumerate("xyz")})
         elif self._pinned_any:
             shift = (
-                (self.pinned_targets(t) - self._pinned_base()).mean(0).double().cpu()
+                (self.pinned_targets(t) - self._pinned_base()).mean(0).cpu().double()
                 if self.pinned_targets is not None
                 else torch.zeros(3, dtype=torch.float64)
             )
@@ -510,14 +652,14 @@ class Problem(BaseProblem):
         values = self.controls(t) if self.controls else {}
         for o in self.obstacles:
             offset = torch.as_tensor(values.get(f"obstacle_offset/{o.name}", 0.0))
-            offset = offset.detach().double().cpu().broadcast_to((3,))
+            offset = offset.detach().cpu().double().broadcast_to((3,))
             for i, a in enumerate("xyz"):
                 out[f"obstacle_{_clean(o.name)}_{a}"] = float(offset[i])
         for name, key in self._scalar_controls().items():
             out[name] = float(torch.as_tensor(values.get(key, 0.0), dtype=torch.float64))
         for key, motion in self.motions().items():
             r, sh = motion.fn(t)
-            flat = torch.cat((r.reshape(-1), sh.reshape(-1))).double().cpu()
+            flat = torch.cat((r.reshape(-1), sh.reshape(-1))).cpu().double()
             out.update({f"motion_{key}_{e}": float(flat[i]) for i, e in enumerate(POSE)})
         if self._aux_terms():  # time at the end of the step, for the auxiliary state
             out["t"] = float(t)
@@ -576,11 +718,11 @@ class Problem(BaseProblem):
             cached = False
             count = self._pinned_count
             if self.pinned_targets is not None and 0 < count <= PINNED_ROWS_MAX:
-                base = self._pinned_base().double().cpu()
+                base = self._pinned_base().cpu().double()
                 span = float((base.max(0).values - base.min(0).values).max()) or 1.0
                 for k in range(9):
                     t = k * self.steps * self.dt / 8.0
-                    shift = self.pinned_targets(t).detach().double().cpu() - base
+                    shift = self.pinned_targets(t).detach().cpu().double() - base
                     if float((shift - shift.mean(0)).abs().max()) > 1e-9 * span:
                         cached = True
                         break
@@ -589,7 +731,7 @@ class Problem(BaseProblem):
 
     def prepare_export(
         self,
-        max_pairs: int = 250_000,
+        max_pairs: int = MAX_EXPORT_PAIRS,
         pair_capacity: Sequence[tuple[int, int]] | None = None,
     ) -> None:
         """Make the problem exportable: no detection inside the graph.

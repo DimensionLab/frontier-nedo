@@ -4,6 +4,7 @@ gradient/update history as solver memory."""
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 import torch
@@ -12,15 +13,26 @@ from torch import nn
 
 from .network import History, LearnedOptimizer, Levels, MeshGraph, voxel_clusters
 
+#: graph blocks per iteration and the first step length of new networks
+DEFAULT_DEPTH = 2
+DEFAULT_INITIAL_SCALE = 1e-4
+_BLOCK = re.compile(r"^net\.blocks\.(\d+)\.")
+
 
 class NeDO(Solver):
-    """Neural Deformable Optimizer: a ~110K-parameter mesh graph network (``width=96``,
-    ``depth=1``) that reads the current gradient, the last ``history`` gradients and applied
-    updates, and returns a direction per vertex and a step length per body.
+    """Neural Deformable Optimizer: a mesh graph network that reads the current gradient,
+    the last ``history`` gradients and applied updates, and returns a direction per vertex
+    and a step length per body.
 
-    ``pool=True`` adds two coarse levels to every block: the mean over voxel clusters of each
-    body (``cells``^3 grid, rebuilt from the positions at the start of every time step) and
-    over the whole body. At width 89 it has about the default parameter count.
+    ``depth`` graph blocks run per iteration (default 2). ``pool`` (default on) adds two
+    coarse levels to every block: the mean over voxel clusters of each body (``cells``^3
+    grid, rebuilt from the positions at the start of every time step) and over the whole
+    body, so a global mode (a membrane's bulge, a cable's swing) is seen in one iteration.
+
+    Specs written before these defaults (``depth: 1`` and no ``pool``, with
+    ``initial_scale`` always named) rebuild as they were trained: ``pool`` left out next to
+    a given ``initial_scale`` means off. Loading a checkpoint also takes its block count and
+    pooling from the weights (:meth:`load_state_dict`).
 
     Unknowns must have 3 components per row (vertex positions). Fork this class, or register
     another :class:`~frontier.solvers.Solver` under ``frontier.solvers``, to try another
@@ -30,14 +42,19 @@ class NeDO(Solver):
     def __init__(
         self,
         width: int = 96,
-        depth: int = 1,
+        depth: int = DEFAULT_DEPTH,
         history: int = 1,
-        initial_scale: float = 1e-4,
-        pool: bool = False,
+        initial_scale: float | None = None,
+        pool: bool | None = None,
         cells: int = 6,
     ) -> None:
         super().__init__()
-        self.net = LearnedOptimizer(width, depth, history, initial_scale, pool, cells)
+        if pool is None:
+            # a spec of the old spec(), which always named initial_scale and named pool only
+            # when it was on
+            pool = initial_scale is None
+        scale = DEFAULT_INITIAL_SCALE if initial_scale is None else initial_scale
+        self.net = LearnedOptimizer(width, depth, history, scale, pool, cells)
 
     def config(self) -> dict[str, Any]:
         return dict(self.net.spec())
@@ -162,10 +179,34 @@ class NeDO(Solver):
     def detach_memory(self, memory: History) -> History:
         return memory.detach()
 
+    def reseed(self, memory: History) -> History | None:
+        """After a change of state this solver did not make: the past gradients and updates
+        belong to iterates the state has left and are cleared; the per-body step length
+        still measures the bodies and is kept."""
+        if memory is None:
+            return None
+        return History(
+            torch.zeros_like(memory.gradients),
+            torch.zeros_like(memory.updates),
+            memory.log_scale.detach().clone(),
+        )
+
     def load_state_dict(self, state_dict, strict: bool = True, assign: bool = False):  # type: ignore[override]
-        """Accepts checkpoints of the bare network (keys without the ``net.`` prefix)."""
+        """Accepts checkpoints of the bare network (keys without the ``net.`` prefix), and
+        rebuilds the network with the checkpoint's block count and pooling when they differ
+        from this instance's (a checkpoint of an older default)."""
         if state_dict and not any(k.startswith("net.") for k in state_dict):
             state_dict = {f"net.{k}": v for k, v in state_dict.items()}
+        blocks = {int(m.group(1)) for k in state_dict if (m := _BLOCK.match(k))}
+        if blocks:
+            depth = max(blocks) + 1
+            pool = any(".coarse." in k for k in state_dict)
+            net = self.net
+            if depth != net.depth or pool != net.pool:
+                param = next(net.parameters())
+                self.net = LearnedOptimizer(
+                    net.width, depth, net.history, net.initial_scale, pool, net.cells
+                ).to(device=param.device, dtype=param.dtype)
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def parameter_count(self) -> int:

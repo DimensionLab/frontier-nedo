@@ -25,7 +25,7 @@ The extension needs the Frontier SDK (`frontier.solvers`), which every Frontier 
 
 ```yaml
 task: learned_solver
-solver: {name: nedo, params: {width: 96, depth: 1, history: 1}}
+solver: {name: nedo, params: {width: 96, depth: 2, history: 1, pool: true}}
 scenarios:
   - {name: nedo/sheet_drape, weight: 1}
   - {name: nedo/beam_sag, weight: 1}
@@ -45,17 +45,57 @@ solver = NeDO()
 state, report = solve(solver, problem, problem.initial(), iterations=10)
 ```
 
-### Coarse pooling
+### Network: two blocks with coarse pooling
 
-`params: {pool: true, width: 89}` adds two coarse levels to every message-passing block: the
-mean of the hidden state over voxel clusters of each body (a 6³ grid over its bounding box,
-`cells` to change it, rebuilt at the start of every time step) and over the whole body. A
-vertex then hears from the whole body in one block rather than one mesh edge per block. At
-width 89 the network has 113,657 parameters, about the default count. Measured on held-out
-harness, surgical and airbag cases with equal training time, it gave 0.87 of the default
-network's error overall: 47 % less on the organ probe and 11 % less on the airbag, and
-no difference on the harness after longer training. The default stays `pool: false`, so
-existing checkpoints load unchanged.
+New networks run two message-passing blocks per iteration (`depth: 2`) with coarse pooling
+(`pool: true`): every block also averages the hidden state over voxel clusters of each body
+(a 6³ grid over its bounding box, `cells` to change it, rebuilt at the start of every time
+step) and over the whole body. A vertex then hears from the whole body in one iteration, which
+global modes (a membrane's bulge, a cable's swing) need. At width 96 that is 234,532
+parameters. Measured on held-out harness, surgical and airbag cases with equal training time,
+pooling alone gave 0.87 of the one-block network's error overall: 47 % less on the organ
+probe, 11 % less on the airbag, no difference on the harness.
+
+The shipped models are one block without pooling (`depth: 1`, `pool: false`). Their cards
+name `initial_scale` and not `pool`, and a spec of that form rebuilds as trained; loading a
+checkpoint also takes its block count and pooling from the weights. Write `pool: false` to
+train the old network.
+
+### Long rollouts: acceptance, episodes and loss
+
+A learned step is accepted by force balance (`frontier.solvers.Acceptance`): NeDO problems
+give the load scale (`Problem.load_scale`: the weight and the forces of load terms, those
+with `load = True` such as pressure, point loads, gas and frame acceleration) and the
+float32 rounding floor of the gradient (`Problem.precision_floor`: the gradient's change when
+every unknown moves by its own rounding error, 3 to 4 times the float32 gradient at the
+float64 solution). A step under a held load passes once its forces balance. `solve(...,
+max_iterations=N, precise=True)` iterates the learned updates until the step passes, on a
+float64 state; with the displacement form (`displacement: true`) that is the setting for
+rollouts longer than the training horizon.
+
+Every scenario takes an `episode` parameter for training on the programs long rollouts
+meet: `slow` (a factor or a `[low, high]` range) runs the schedule that many times slower,
+`hold` (a probability) holds the load from a random time on, and `steps` (a count or a
+range) sets the episode's length. Rigid motions, pinned targets and controls follow the
+episode's clock (`Problem.retime`).
+
+```yaml
+scenarios:
+  - name: industrial/membrane_wind
+    params: {episode: {slow: [1, 6], hold: 0.5, steps: [12, 300]}}
+train:
+  horizons: [1, 2, 4, 8, 16, 32, 64, 128, 256]
+  classical_moves: 0.05  # finish 5 % of steps classically; memory is re-seeded after
+```
+
+`residual_weight` (default 0) adds the scaled gradient norm after the update to the
+incremental potential. On `membrane_wind` (CPU, 12,000 steps, the episodes above) it did not
+help: the largest trajectory error over a 300-step held-load rollout rose from 0.003 mm at
+weight 0 to 0.25 mm at 0.1 and 0.59 mm at 1. Leave it at 0 unless a measurement on your
+problem says otherwise.
+
+After a classical step NeDO's memory is re-seeded (`NeDO.reseed`): the past gradients and
+updates are cleared and the per-body step length is kept.
 
 ### Iterative linear solves in the reference
 
@@ -158,7 +198,6 @@ Libraries used for scene input and their licences (no GPL or AGPL dependency):
 | `motion.py` | Rigid motions over time (hinge, slide, path) and obstacles that follow them |
 | `pressure.py` | Pressure on surfaces frozen at a load shape: flat-plate wind model, or any function (a trained field surrogate, a panel method) for fluid-structure coupling |
 | `newton.py` | Float64 Newton for the reference solution of stiff static steps (`meta["reference"] = "newton"`; needs `frontier-nedo[reference]`) |
-| `krylov.py`, `newton_krylov.py` | Iterative linear solves for the Newton reference: conjugate gradients with classical preconditioners, and the `newton_krylov` scenario option |
 | `rod_newton.py` | Newton for rod networks (clips, ties, contact) with a sparse Hessian from coloured products (`Problem(newton_reference=True)`) |
 | `constraints.py` | Contact inside a union of tubes (vessels, conduits), contact of points inside surface triangles, grasp springs that follow a moving obstacle, sliding stitches (a rod sliding through points) |
 | `mesh.py`, `shapes.py` | Bodies, scenes and mesh generators |

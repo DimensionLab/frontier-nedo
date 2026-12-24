@@ -7,10 +7,16 @@ which the package exposes as the ``frontier.problems`` collection ``nedo`` (so s
 ``sheet_drape`` is ``nedo/sheet_drape``). Another package does the same with its own
 collection name and its own ``PROBLEMS`` mapping.
 
+Every scenario accepts ``episode``, the loading program of a training episode
+(:func:`episode_clock`): ``slow`` (a factor or a ``[low, high]`` range, drawn log-uniform)
+runs the schedule that many times slower, ``hold`` (a probability) holds the load from a
+time drawn over the schedule's duration, and ``steps`` (a count or a range) sets the
+episode's length, by default the schedule's steps times the slow-down. Held loads, slow
+ramps and long horizons are what long rollouts meet and short training episodes miss.
+
 Every scenario accepts ``displacement: true``: the problem's unknowns become displacements
 from the rest positions (:meth:`Problem.use_displacement`), which keeps float32 precision on
-stiff materials. Every scenario with a Newton reference accepts ``newton_krylov``
-(:mod:`..newton_krylov`).
+stiff materials.
 """
 
 from __future__ import annotations
@@ -43,8 +49,11 @@ class Collection(dict[str, Callable[..., Problem]]):
                 values = dict(params)
                 values["_device"] = str(device)
                 problem = fn(values, generator)
+                if values.get("episode"):
+                    apply_episode(problem, values["episode"], generator)
                 if values.get("displacement"):
                     problem.use_displacement()
+                # every scenario with a Newton reference takes `newton_krylov` (see that module)
                 if values.get("newton_krylov") not in (None, False):
                     from ..newton_krylov import attach
 
@@ -65,6 +74,49 @@ class Collection(dict[str, Callable[..., Problem]]):
 
 PROBLEMS = Collection()
 register = PROBLEMS.register
+
+
+def _draw(value: Any, gen: torch.Generator, log: bool = False) -> float:
+    """A number, or one drawn from a ``[low, high]`` range."""
+    if isinstance(value, list | tuple):
+        low, high = float(value[0]), float(value[1])
+        return log_uniform(gen, low, high) if log and low > 0 else uniform(gen, low, high)
+    return float(value)
+
+
+def episode_clock(slow: float, hold_at: float | None) -> Callable[[float], float]:
+    """The schedule time at time ``t``: ``t / slow``, held at ``hold_at`` from then on."""
+    if slow <= 0:
+        raise ValueError(f"episode slow-down must be positive, got {slow}")
+
+    def clock(t: float) -> float:
+        s = t / slow
+        return s if hold_at is None else min(s, hold_at)
+
+    return clock
+
+
+def apply_episode(problem: Problem, spec: dict[str, Any], gen: torch.Generator) -> Problem:
+    """Retime ``problem`` for one training episode drawn from ``spec`` (see the module doc);
+    the drawn values go to ``problem.meta["episode"]``."""
+    unknown = set(spec) - {"slow", "hold", "steps"}
+    if unknown:
+        raise ValueError(f"episode: unknown keys {sorted(unknown)} (slow, hold, steps)")
+    duration = problem.steps * problem.dt
+    slow = _draw(spec.get("slow", 1.0), gen, log=True)
+    hold_at = None
+    if float(torch.rand((), generator=gen)) < float(spec.get("hold", 0.0)):
+        hold_at = uniform(gen, 0.0, duration)
+    steps = spec.get("steps")
+    problem.steps = (
+        max(1, round(_draw(steps, gen)))
+        if steps is not None
+        else max(1, round(problem.steps * slow))
+    )
+    if slow != 1.0 or hold_at is not None:
+        problem.retime(episode_clock(slow, hold_at))
+    problem.meta["episode"] = {"slow": slow, "hold_at": hold_at, "steps": problem.steps}
+    return problem
 
 
 def device_of(params: dict[str, Any]) -> torch.device:

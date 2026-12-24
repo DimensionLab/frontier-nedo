@@ -451,6 +451,14 @@ class PairContact:
         self.vt_active = self.vt_valid.to(x.dtype) * (dvt < self.rq).to(x.dtype)
         self.ss_active = self.ss_valid.to(x.dtype) * (dss < self.rq).to(x.dtype)
 
+    def candidate_count(self) -> int:
+        """Pairs an exported step that keeps every candidate would hold: every point against
+        every triangle and every pair of segments (before the rest-state exclusion)."""
+        count = self.points.numel() * self.triangles.shape[0]
+        if self.segments.numel():
+            count += self.segments.shape[0] * (self.segments.shape[0] - 1) // 2
+        return int(count)
+
     def use_all_candidates(self, limit: int) -> None:
         """Keep every pair that the rest-state exclusion allows as a fixed candidate set
         (for exported steps: no detection, pairs beyond the radius add nothing). Raises
@@ -458,9 +466,7 @@ class PairContact:
         rest = self.scene.rest
         dev = rest.device
         empty = torch.empty(0, dtype=torch.long, device=dev)
-        count = self.points.numel() * self.triangles.shape[0]
-        if self.segments.numel():
-            count += self.segments.shape[0] * (self.segments.shape[0] - 1) // 2
+        count = self.candidate_count()
         if count > limit:
             raise ValueError(
                 f"pair contact has {count} candidate pairs (limit {limit}); an exported step "
