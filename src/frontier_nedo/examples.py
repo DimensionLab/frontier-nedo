@@ -21,7 +21,7 @@ import numpy as np
 import torch
 from frontier.examples import ExampleSpec, Level, ModelRef, Param, Rollout
 from frontier.examples.capture import Out, Stepper, capture, device
-from frontier.solvers import Attachment, Fallback, Problem, build_problem, solve
+from frontier.solvers import Acceptance, Attachment, Fallback, Problem, build_problem, solve
 
 from .motion import MovingObstacle
 from .solver import NeDO
@@ -122,6 +122,34 @@ def learned_step(
         "iterations": iterations,
         "fallback": fallback,
         "fallback_iterations": fallback_iterations,
+    }
+    return step
+
+
+def converged_learned_step(solver: Any, max_iterations: int = 80, ratio: float = 1e-4) -> Stepper:
+    """Learned updates only, until the residual is ``ratio`` of the step's first one or
+    ``max_iterations`` were made, with the state in float64. For a case whose outputs (a
+    reaction force, a strain) read the residual a fixed small number of updates leaves."""
+    acceptance = Acceptance(ratio=ratio, mode="relative")
+
+    def step(problem: Problem, state: Any) -> Any:
+        return solve(
+            solver,
+            problem,
+            state,
+            iterations=1,
+            acceptance=acceptance,
+            max_iterations=max_iterations,
+            precise=True,
+        )
+
+    step.settings = {  # type: ignore[attr-defined]  (read by exports of the example)
+        "iterations": max_iterations,
+        "fallback": None,
+        "fallback_iterations": 200,
+        "acceptance": "relative",
+        "acceptance_ratio": ratio,
+        "precise": True,
     }
     return step
 
