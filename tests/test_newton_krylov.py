@@ -4,6 +4,7 @@ without the package that provides it."""
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -132,6 +133,31 @@ def test_the_learned_one_without_its_package_says_where_to_get_it(monkeypatch, v
     with pytest.raises(MissingPreconditioner):
         attach(problem, value)
     assert problem.newton_inner is None  # nothing was put in its place
+
+
+def test_an_installed_package_is_refused_to_a_user_who_does_not_have_it(monkeypatch) -> None:
+    extension_set = pytest.importorskip("frontier_plugins.extension_set")
+
+    class Dist:
+        version = "1.0.0"
+        metadata = {"Name": "acme-preconditioner"}
+        entry_points = [SimpleNamespace(group="frontier.plugins", name="acme-preconditioner")]
+
+    point = _Point(_Stub)
+    point.dist = Dist()  # type: ignore[attr-defined]
+    _installed(monkeypatch, point)
+    option = {"preconditioner": "learned", "factor": "f.pt"}
+
+    def job(*rows: Any) -> None:
+        given = extension_set.ExtensionSet(rows, frozenset())
+        monkeypatch.setenv(extension_set.ENV, extension_set.dump(given))
+
+    job()
+    with pytest.raises(MissingPreconditioner, match="hello@dimensionlab.org"):
+        COLLECTION["sheet"]({"newton_krylov": option}, torch.Generator())
+    job(extension_set.Extension("acme-preconditioner", "acme-preconditioner", "1.0.0"))
+    problem = COLLECTION["sheet"]({"newton_krylov": option}, torch.Generator())
+    assert problem.reference_lineage()["preconditioner"] == "stub"
 
 
 def test_the_learned_one_with_a_package_is_used_and_recorded(monkeypatch) -> None:

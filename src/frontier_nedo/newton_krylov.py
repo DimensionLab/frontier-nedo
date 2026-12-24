@@ -14,7 +14,8 @@ by preconditioned conjugate gradients (:mod:`.krylov`)::
 
 ``learned`` comes from a separate package (:data:`ACCESS`), found through the entry-point group
 ``frontier.preconditioners``; keys other than the ones above are handed to it. Without that
-package the option raises :class:`MissingPreconditioner`: nothing else is used in its place.
+package, or on a Frontier server where it is not installed for the user, the option raises
+:class:`MissingPreconditioner`: nothing else is used in its place.
 
 A direction the Newton rejects is replaced by the direct solve and counted (``fallbacks``). A step
 that gets stuck above the tolerance goes on with direct solves and is counted
@@ -104,10 +105,20 @@ def learned(options: dict[str, Any]) -> Any:
     group ``frontier.preconditioners``: a function from the options to an object with ``name``,
     ``setup(system)`` (:class:`.krylov.Preconditioner`), ``lineage()`` (what a report records)
     and optionally ``graphs(problem)`` and ``runtime(problem)`` (for a deployed bundle)."""
-    found = [e for e in entry_points(group=GROUP) if e.name == LEARNED]
+    found = [e for e in entry_points(group=GROUP) if e.name == LEARNED and _granted(e)]
     if not found:
         raise MissingPreconditioner(ACCESS)
     return found[0].load()(dict(options))
+
+
+def _granted(point: Any) -> bool:
+    """Whether this process may use an installed package: on a Frontier server only when the
+    extension is installed for the person, their team or organisation."""
+    try:
+        from frontier_plugins.extension_set import refusal
+    except ImportError:  # nothing decides here
+        return True
+    return refusal(point) is None
 
 
 class Tally(list[dict[str, Any]]):
