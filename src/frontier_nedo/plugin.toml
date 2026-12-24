@@ -8,6 +8,7 @@ data_model_version = "1.1"
 description = "Learned iterative solver for deformables: a small graph network trained on the energy, no data."
 
 [api]
+sdk = ">=1.1,<2"
 solvers = ">=1,<2"
 problems = ">=1,<2"
 
