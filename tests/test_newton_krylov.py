@@ -150,6 +150,33 @@ def test_the_learned_one_with_a_package_is_used_and_recorded(monkeypatch) -> Non
     assert problem.reference_runtime() == {"method": "newton-krylov"}
 
 
+def test_a_step_that_gets_stuck_is_finished_by_the_direct_solve_and_counted() -> None:
+    def tiny(system: Any) -> tuple[torch.Tensor, dict[str, Any]]:
+        return 1e-12 * system.rhs, {}  # downhill, and never there
+
+    problem = COLLECTION["sheet"]({"newton_krylov": "ic0"}, torch.Generator())
+    problem.newton_inner = tiny
+    _, rep = reference(problem, _start(problem))
+    assert rep.residual > 1e-2 * rep.residual0  # an inner solve of its own is left alone
+    assert problem.reference_lineage()["counts"]["finished_direct"] == 0
+
+    tiny.finish = True  # type: ignore[attr-defined]  # what `krylov` sets
+    out, rep = reference(problem, _start(problem))
+    assert rep.residual <= 1e-6 * rep.residual0
+    assert torch.allclose(out.x, _reference(), atol=1e-8)
+    counts = problem.reference_lineage()["counts"]
+    assert counts["finished_direct"] == 1 and counts["unconverged"] == 0
+
+
+def test_a_step_nothing_can_finish_is_counted_as_unconverged(monkeypatch) -> None:
+    problem = COLLECTION["sheet"]({"newton_krylov": "ic0"}, torch.Generator())
+    s = _start(problem)
+    step = problem.begin(s)
+    problem.converge(step.start, step, max_iter=1, tolerance=1e-300)
+    counts = problem.reference_lineage()["counts"]
+    assert counts["finished_direct"] == 1 and counts["unconverged"] == 1
+
+
 def test_settings_are_checked() -> None:
     assert NewtonKrylov.parse(True) == NewtonKrylov("ic0")
     for value, match in (

@@ -16,10 +16,11 @@ by preconditioned conjugate gradients (:mod:`.krylov`)::
 ``frontier.preconditioners``; keys other than the ones above are handed to it. Without that
 package the option raises :class:`MissingPreconditioner`: nothing else is used in its place.
 
-Every accepted step meets the same tolerance; where a problem has several equilibria, the path,
-and so the end state, can differ. A direction the Newton rejects is replaced by the direct solve
-and counted (``fallbacks``). :func:`lineage` gives the settings and the
-running counts for the run's verification report.
+A direction the Newton rejects is replaced by the direct solve and counted (``fallbacks``). A step
+that gets stuck above the tolerance goes on with direct solves and is counted
+(``finished_direct``), and once more (``unconverged``) if it stays above. Where a problem has
+several equilibria, the path, and so the end state, can differ. :func:`lineage` gives the settings
+and the running counts for the run's verification report.
 """
 
 from __future__ import annotations
@@ -120,6 +121,8 @@ class Tally(list[dict[str, Any]]):
             "pcg_iterations": 0,
             "hessian_vector_products": 0,
             "fallbacks": 0,
+            "finished_direct": 0,
+            "unconverged": 0,
             "negative_curvature": 0,
             "shifted": 0,
             "setup_seconds": 0.0,
@@ -128,6 +131,10 @@ class Tally(list[dict[str, Any]]):
 
     def append(self, record: dict[str, Any]) -> None:  # noqa: D102 - list API
         t = self.totals
+        if "finished_direct" in record:  # a step, not an iteration
+            t["finished_direct"] += 1
+            t["unconverged"] += bool(record["unconverged"])
+            return
         t["newton_iterations"] += 1
         t["pcg_iterations"] += int(record.get("pcg_iterations") or 0)
         t["hessian_vector_products"] += int(record.get("hvps") or 0)

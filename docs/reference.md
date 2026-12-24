@@ -93,9 +93,9 @@ params:
     max_iter: 1000       # iterations per linear solve
 ```
 
-Every accepted step meets the same tolerance; where a problem has several equilibria, the path, and
-so the end state, can differ. `problem.reference_lineage()` returns the settings and the running
-counts for a report. `preconditioner: learned` is a separate package. Write to
+Check the residual in the report. A step that gets stuck above the tolerance goes on with direct
+solves: `problem.reference_lineage()` counts it as `finished_direct`, and as `unconverged` if it stays
+above. Where a problem has several equilibria, the path, and so the end state, can differ. `preconditioner: learned` is a separate package. Write to
 hello@dimensionlab.org for access. Without it the option stops with that message.
 
 ## Simulate your own meshes, CAD and robots

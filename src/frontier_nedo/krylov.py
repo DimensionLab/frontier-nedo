@@ -312,4 +312,6 @@ def krylov(
             **info,
         }
 
+    # a step this solve leaves above the tolerance is finished by the direct solve
+    solve.finish = True  # type: ignore[attr-defined]
     return solve

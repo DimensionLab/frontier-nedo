@@ -514,33 +514,32 @@ class Problem(BaseProblem):
         ``newton_reference`` uses :mod:`.rod_newton` (sparse Hessian from coloured products,
         for rod networks with clips, ties and contact) to the absolute residual
         ``newton_tolerance`` or ``tolerance`` if smaller. ``meta["reference"] = "newton"``
-        uses :mod:`.newton` (element tangents for solids, a dense Hessian otherwise)."""
-        if self.newton_reference:
-            from .rod_newton import newton as rod_newton
+        uses :mod:`.newton` (element tangents for solids, a dense Hessian otherwise).
 
-            tol = min(tolerance, self.newton_tolerance)
-            return rod_newton(
-                self,
-                x,
-                step,
-                tolerance=tol,
-                max_iter=min(max_iter, 100),
-                inner=self.newton_inner,
-                stats=self.newton_stats,
-            )
-        if self.meta.get("reference") == "newton":
+        A step that an iterative linear solve (:func:`.krylov.krylov`) leaves above the
+        tolerance goes on with direct solves and is counted in ``newton_stats``."""
+        newton: Any
+        if self.newton_reference:
+            from .rod_newton import newton
+
+            tolerance, limit = min(tolerance, self.newton_tolerance), 100
+        elif self.meta.get("reference") == "newton":
             from .newton import newton
 
-            return newton(
-                self,
-                x,
-                step,
-                max_iter=min(max_iter, 60),
-                tolerance=tolerance,
-                inner=self.newton_inner,
-                stats=self.newton_stats,
-            )
-        return None
+            limit = 60
+        else:
+            return None
+        limits = {"tolerance": tolerance, "max_iter": min(max_iter, limit)}
+        x, used, trace = newton(
+            self, x, step, inner=self.newton_inner, stats=self.newton_stats, **limits
+        )
+        if not trace or trace[-1] <= tolerance or not getattr(self.newton_inner, "finish", False):
+            return x, used, trace
+        x, more, rest = newton(self, x, step, **limits)
+        if self.newton_stats is not None:
+            above = not (rest or trace)[-1] <= tolerance
+            self.newton_stats.append({"finished_direct": True, "unconverged": above})
+        return x, used + more, trace + rest
 
     def diverged(self, x: torch.Tensor) -> bool:
         if not bool(torch.isfinite(x).all()):
