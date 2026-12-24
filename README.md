@@ -36,7 +36,8 @@ goes through laptops, cloud providers, Docker, Slurm and Kubernetes.
 python -m frontier.examples run sheet-drape --picture sheet.png --film sheet.gif
 ```
 
-A cloth sheet falls onto a ball. After one to two minutes the command prints
+A cloth sheet falls onto a ball. The command says what it is doing, and after two to three minutes
+(measured: 117 s on an NVIDIA RTX 2000 Ada, 167 s on an RTX A4000 with a processor from 2017) it prints
 
 ```text
 Cloth sheet draped over a ball
@@ -48,7 +49,8 @@ Picture: sheet.png
 Film: sheet.gif
 ```
 
-and `sheet.png` looks like this. Your displacement should be between 460 and 480 mm.
+and `sheet.png` looks like this. The cloth folds a little differently every time, so your number will
+differ: in our runs on two machines the displacement at the end was between 432 and 471 mm.
 
 ![Six moments of the sheet falling onto the ball](media/sheet.png)
 
