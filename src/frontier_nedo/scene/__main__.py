@@ -4,13 +4,14 @@
     python -m frontier_nedo.scene check scene.yaml [--json report.json]
     python -m frontier_nedo.scene run scene.yaml --steps 100 --solver newton --out runs/scene
     python -m frontier_nedo.scene run scene.yaml --solver learned --checkpoint best.pt \\
-        --iterations 10 [--fallback 0.05]
+        --iterations 10 [--fallback 0.05] --check 5 --picture scene.png --film scene.gif
 
 ``check`` reads the scene (meshes, repair, tetrahedralisation, articulated assemblies),
 builds the problem and prints a report: bodies, mesh checks, tet quality, links, joints,
 unknowns and warnings. ``run`` steps the problem with the float64 Newton reference or a
 trained NeDO checkpoint and writes ``rollout.npz`` (positions per frame, times, per-step
-residuals and iterations, cells, visual meshes per frame) and ``summary.json``; with the
+residuals and iterations, cells, visual meshes per frame) and ``summary.json``. ``--picture``
+and ``--film`` draw the rollout (:mod:`frontier.examples.picture`), without a display. With the
 Frontier runtime (``frontier_train``) installed it also writes the rollout store
 ``predictions/<name>.zarr`` that Frontier's viewers read.
 """
@@ -200,6 +201,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             return reference(p, s)
 
     state = problem.initial()
+    states, reports = [state], []
     frames = [problem.positions(state.x).detach().double().cpu().numpy()]
     times = [0.0]
     rows: list[dict[str, Any]] = []
@@ -213,6 +215,8 @@ def cmd_run(args: argparse.Namespace) -> int:
             break
         frames.append(problem.positions(state.x).detach().double().cpu().numpy())
         times.append(state.t)
+        states.append(state)
+        reports.append(rep)
         rows.append(
             {
                 "iterations": rep.iterations,
@@ -265,10 +269,87 @@ def cmd_run(args: argparse.Namespace) -> int:
         ),
         "bodies": [b.name for b in problem.scene.bodies],
     }
+    if args.check:
+        summary["check"] = _check(problem, states, args.check)
     (out / "summary.json").write_text(json.dumps(_clean(summary), indent=2))
     _store(problem, frames, times, rows, signals, out)
     print(json.dumps(_clean(summary)))
+    if args.check:
+        c = summary["check"]
+        print(
+            f"Check: {c['steps']} steps solved again by the converged reference from the same"
+            f" state. Distance: at most {c['max_mm']:.3g} mm, typically {c['median_mm']:.3g} mm;"
+            f" the largest movement in one of these steps is {c['moved_mm']:.3g} mm."
+        )
+    if args.picture or args.film:
+        _draw(problem, scene.name, states, reports, args)
     return 0 if failed is None else 1
+
+
+def _check(problem: Any, states: list[Any], count: int) -> dict[str, Any]:
+    """The error of single steps: ``count`` steps spread over the run, each solved by the
+    converged float64 reference from the state the run was in, against what the run made of it.
+    Meshing a scene twice gives two meshes, so two runs cannot be compared point by point."""
+    from frontier.solvers import reference
+
+    last = len(states) - 1
+    picked = sorted({round(k) for k in np.linspace(0, last - 1, min(count, last))})
+    worst, typical, moved = [], [], []
+    for k in picked:
+        exact, _ = reference(problem, states[k])
+        start, end, made = (
+            problem.positions(s.x).detach().double().cpu()
+            for s in (states[k], exact, states[k + 1])
+        )
+        gap = 1e3 * (made - end).norm(dim=-1)
+        worst.append(float(gap.max()))
+        typical.append(float(gap.median()))
+        moved.append(1e3 * float((end - start).norm(dim=-1).max()))
+    return {
+        "steps": len(picked),
+        "max_mm": max(worst),
+        "median_mm": float(np.median(typical)),
+        "moved_mm": max(moved),
+    }
+
+
+def _draw(
+    problem: Any, name: str, states: list[Any], reports: list[Any], args: argparse.Namespace
+) -> None:
+    """The run as a picture and a film, from its states: nothing is solved again."""
+    from frontier.examples import ExampleSpec, Level
+    from frontier.examples.capture import capture
+    from frontier.examples.picture import save_film, save_picture
+
+    from ..examples import obstacle_points
+
+    level = Level("scene", "", {}, 0.0)
+    learned = args.solver == "learned"
+    steps = iter(zip(states[1:], reports, strict=True))
+    rollout = capture(
+        problem,
+        lambda _problem, _state: next(steps),
+        spec=ExampleSpec(
+            id=name, title=name.replace("_", " ").capitalize(), summary="", description="",
+            params=(), levels=(level,), default_level="scene", fields=(), signals=(), look={},
+            model=None, runner=lambda *_: None,  # type: ignore[arg-type, return-value]
+            extension="frontier-nedo",
+        ),
+        params={},
+        level=level,
+        fields=(),
+        signals=(),
+        steps=len(reports),
+        state=states[0],
+        model={"name": Path(args.checkpoint).name} if learned else {},
+        attachment_points=obstacle_points(problem),
+        clip_obstacles=1.0,
+    )  # fmt: skip
+    rollout.meta["solver"] = "Classical reference solver in float64, no trained model."
+    if args.picture:
+        print(f"Picture: {save_picture(rollout, args.picture)}")
+    if args.film:
+        print(f"Film: {save_film(rollout, args.film)}")
 
 
 def _store(
@@ -325,6 +406,15 @@ def main(argv: list[str] | None = None) -> int:
     )
     run.add_argument("--device", default="cpu")
     run.add_argument("--out", default="runs/scene")
+    run.add_argument(
+        "--check",
+        type=int,
+        default=0,
+        metavar="N",
+        help="solve N steps again with the converged reference and print the distance",
+    )
+    run.add_argument("--picture", help="six moments of the run as a PNG")
+    run.add_argument("--film", help="the run as a .gif or .mp4")
     run.add_argument("--quiet", action="store_true")
     args = parser.parse_args(argv)
     try:

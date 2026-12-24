@@ -1,0 +1,5 @@
+# Everything this repository needs. The Frontier packages come from their public repositories:
+# the name `frontier` on PyPI belongs to an unrelated project, so do not `pip install frontier`.
+frontier[torch,pictures] @ git+https://github.com/DimensionLab/frontier-sdk#subdirectory=packages/frontier
+frontier-plugins @ git+https://github.com/DimensionLab/frontier-format#subdirectory=packages/frontier-plugins
+-e .
