@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import torch
 from frontier.solvers import Step
+from frontier.solvers.fallback import ENERGY_ROUNDOFF, EnergyFloor
 
 from .energy import PointLoads, SolidHyperelastic
 from .inner import InnerSolve, NewtonSystem, energy_products, run_inner
@@ -35,25 +36,8 @@ if TYPE_CHECKING:
     from .problem import Problem
 
 
-# energy changes below this fraction of the energy are treated as round-off by the line search,
-# as are those below the measured rounding of the energy (:func:`energy_rounding`)
-ROUNDOFF = 1e-10
-
-
-def energy_rounding(problem: Problem, x: torch.Tensor, step: Step) -> float:
-    """What the last digit of the unknowns is worth in energy: the largest change of the
-    potential over a few random moves of every coordinate to a neighbouring floating-point
-    number. The size of the energy says little about it: large terms cancel in the potential of a
-    stiff plate (tracker: a net -0.16 J with a rounding of 3e-8 J)."""
-    e0 = float(problem.energy(x, step))
-    generator = torch.Generator().manual_seed(0)
-    largest = 0.0
-    for _ in range(4):
-        up = torch.rand(x.shape, generator=generator).to(x.device) < 0.5
-        ends = torch.where(up, math.inf, -math.inf).to(x)
-        change = abs(float(problem.energy(torch.nextafter(x, ends), step)) - e0)
-        largest = max(largest, change) if math.isfinite(change) else largest
-    return largest
+#: the SDK's constant under its old name, which other packages import from here
+ROUNDOFF = ENERGY_ROUNDOFF
 
 
 def det3(f: torch.Tensor) -> torch.Tensor:
@@ -241,6 +225,7 @@ def newton(
     grad = problem.gradient(x, step)
     trace = [float(grad.norm())]
     gains: list[float] = []  # energy lowered by each iteration's accepted step
+    floor = EnergyFloor(lambda y: problem.energy(y, step))
     it = 0
     while it < max_iter:
         if trace[-1] <= tolerance:
@@ -280,7 +265,7 @@ def newton(
         with torch.no_grad():
             e0 = float(problem.energy(x, step))
             slope = float((grad * direction).sum())
-            alpha, noise = 1.0, None
+            alpha = 1.0
             while alpha > 1e-8:
                 trial = x + alpha * direction
                 e1 = float(problem.energy(trial, step))
@@ -288,15 +273,20 @@ def newton(
                     e0
                 ):
                     break
-                # near convergence the expected drop, half the slope, is within the rounding of
-                # the two energies and the test above is noise: accept a step that lowers the
-                # residual
-                if noise is None:
-                    noise = max(ROUNDOFF * abs(e0), 4.0 * energy_rounding(problem, x, step))
-                if math.isfinite(e1) and alpha * abs(slope) <= noise:
-                    problem.moved(trial, step)
-                    if float(problem.gradient(trial, step).norm()) < (1 - 1e-4 * alpha) * trace[-1]:
-                        break
+
+                def lowers(
+                    at: torch.Tensor = trial,
+                    back: torch.Tensor = x,
+                    below: float = (1 - 1e-4 * alpha) * trace[-1],
+                ) -> bool:
+                    problem.moved(at, step)
+                    residual = float(problem.gradient(at, step).norm())
+                    problem.moved(back, step)
+                    return residual < below
+
+                # the energy refused it: the residual decides where rounding hides the change
+                if math.isfinite(e1) and floor.accepts(alpha * slope, x, e0, sum(gains), lowers):
+                    break
                 alpha *= 0.5
             e1 = float(problem.energy(x + alpha * direction, step))
             gains.append(e0 - e1 if math.isfinite(e1) else 0.0)

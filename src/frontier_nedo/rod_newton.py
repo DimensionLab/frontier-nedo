@@ -18,13 +18,14 @@ converged result.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import torch
 from frontier.solvers import Problem, Step
+from frontier.solvers.fallback import EnergyFloor
 
 from .inner import InnerSolve, NewtonSystem, run_inner
-from .newton import ROUNDOFF
 
 
 def coupling(problem: Any) -> torch.Tensor | None:
@@ -233,6 +234,8 @@ def newton(
     trace = [float(g.norm())]
     eye = torch.eye(v.numel(), dtype=v.dtype, device=v.device)
     used, stalled = 0, 0
+    floor = EnergyFloor(potential)
+    first: float | None = None  # the energy at the start of the solve
     while used < max_iter and trace[-1] > tolerance:
         used += 1
         d = None
@@ -261,12 +264,22 @@ def newton(
                 else:
                     lam = max(1e-8 * scale, 10.0 * lam)
         e0, slope, a = float(potential(v)), float(g @ d), 1.0
-        while float(potential(v + a * d)) > e0 + 1e-4 * a * slope and a > 1e-12:
-            # the energy cannot resolve this step: accept it when the residual falls
-            if a * abs(slope) <= ROUNDOFF * abs(e0):
-                problem.moved(assemble(v + a * d), step)
-                if float(grad_fn(v + a * d).norm()) < (1 - 1e-4 * a) * trace[-1]:
-                    break
+        first = e0 if first is None else first
+        while not (e1 := float(potential(v + a * d))) <= e0 + 1e-4 * a * slope and a > 1e-12:
+
+            def lowers(
+                at: torch.Tensor = v + a * d,
+                back: torch.Tensor = v,
+                below: float = (1 - 1e-4 * a) * trace[-1],
+            ) -> bool:
+                problem.moved(assemble(at), step)
+                residual = float(grad_fn(at).norm())
+                problem.moved(assemble(back), step)
+                return residual < below
+
+            # the energy refused it: the residual decides where rounding hides the change
+            if math.isfinite(e1) and floor.accepts(a * slope, v, e0, first - e0, lowers):
+                break
             a *= 0.5
         if a <= 1e-12:  # no descent left at this precision
             break

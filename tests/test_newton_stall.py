@@ -5,12 +5,17 @@ cannot resolve a step, the residual decides."""
 
 from __future__ import annotations
 
+from typing import Any
+
+import pytest
 import torch
+from frontier.solvers.fallback import ENERGY_ROUNDOFF, energy_rounding
 
 from frontier_nedo import Problem
 from frontier_nedo.energy import StepContext
 from frontier_nedo.mesh import Body, Scene
-from frontier_nedo.newton import ROUNDOFF, energy_rounding, newton
+from frontier_nedo.newton import newton
+from frontier_nedo.rod_newton import newton as rod_newton
 
 F64 = torch.float64
 
@@ -81,7 +86,8 @@ class _TautChain:
         return 0.5 * self.k * stretch.square().sum() - 1e4 * x[1:-1, 2].sum() - self.stored
 
 
-def test_the_residual_decides_where_the_energy_cannot() -> None:
+@pytest.mark.parametrize("solver", [newton, rod_newton])
+def test_the_residual_decides_where_the_energy_cannot(solver: Any) -> None:
     n = 12
     line = torch.linspace(0.0, 1.0, n, dtype=F64)
     pts = torch.stack((line, 0.3 * line, 0.1 * line), -1)
@@ -94,12 +100,13 @@ def test_the_residual_decides_where_the_energy_cannot() -> None:
     step = p.begin(p.initial())
     solution, _, _ = newton(p, step.start, step)
     chain.stored = float(p.energy(solution, step)) + 1e-3
-    rounding = energy_rounding(p, solution, step)
-    assert rounding > 100 * ROUNDOFF * abs(float(p.energy(solution, step)))
+    e0 = float(p.energy(solution, step))
+    rounding = energy_rounding(lambda y: p.energy(y, step), solution, e0)
+    assert rounding > 100 * ENERGY_ROUNDOFF * abs(e0)
     for seed in range(20):
         noise = torch.randn(n, 3, dtype=F64, generator=torch.Generator().manual_seed(seed))
         x = solution + 1e-11 * noise.masked_fill(pinned[:, None], 0.0)
         start = float(p.gradient(x, step).norm())
         # the full Newton step solves it; a line search on the energy cuts it at random
-        _, used, trace = newton(p, x, step, tolerance=1e-2 * start)
+        _, used, trace = solver(p, x, step, tolerance=1e-2 * start)
         assert used == 1 and trace[-1] <= 1e-2 * start
