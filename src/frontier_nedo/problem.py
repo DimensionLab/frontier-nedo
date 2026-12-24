@@ -44,6 +44,7 @@ from .energy import (
 )
 from .mesh import Scene
 from .motion import MovingObstacle, RigidMotion
+from .sheet import SheetLevel
 
 Controls = Callable[[float], dict[str, Any]]
 
@@ -127,6 +128,11 @@ class Problem(BaseProblem):
     newton_inner: Any = None
     newton_stats: list[dict[str, Any]] | None = None
     displacement: bool = False
+    # start states in float64: rollouts and training then keep the unknowns and evaluate the
+    # gradient in float64, whatever precision the solver's network has
+    double: bool = False
+    # what the sheet solver needs to know of a flat stiff sheet (:mod:`.sheet`)
+    sheet: SheetLevel | None = None
     # scalar parameters a deployed step takes as inputs (stiffness, load, friction)
     runtime: dict[str, RuntimeParam] = field(default_factory=dict)
 
@@ -185,13 +191,17 @@ class Problem(BaseProblem):
         """Positions and a context in positions, for terms and functions that read points."""
         if ctx.origin is None:
             return x, ctx
+        controls = ctx.controls
+        shape = controls.get("load_shape")
+        if isinstance(shape, torch.Tensor):  # in the unknowns' form, like ``x_prev``
+            controls = {**controls, "load_shape": positions(shape.to(x), ctx)}
         return positions(x, ctx), StepContext(
             positions(ctx.x_prev, ctx),
             ctx.v_prev,
             positions(ctx.y, ctx),
             ctx.h,
             ctx.t,
-            ctx.controls,
+            controls,
             ctx.lagged,
             aux=ctx.aux,
         )
@@ -210,6 +220,8 @@ class Problem(BaseProblem):
         )
         v = torch.zeros_like(x) if self.initial_velocity is None else self.initial_velocity.clone()
         aux = self._aux_initial()
+        if self.double:
+            x, v = precise(x), precise(v)
         return State(self.unknowns(x), v, aux=aux or None)
 
     # -- auxiliary state: from the terms that keep one ------------------------------------------

@@ -42,6 +42,7 @@ frontier-nedo = "frontier_nedo"
 
 [project.entry-points."frontier.solvers"]
 nedo = "frontier_nedo.solver:NeDO"
+nedo-sheet = "frontier_nedo.sheet:SheetSolver"
 
 [project.entry-points."frontier.problems"]
 nedo = "frontier_nedo.scenarios:PROBLEMS"

@@ -16,7 +16,7 @@ ramps and long horizons are what long rollouts meet and short training episodes 
 
 Every scenario accepts ``displacement: true``: the problem's unknowns become displacements
 from the rest positions (:meth:`Problem.use_displacement`), which keeps float32 precision on
-stiff materials.
+stiff materials. ``double: true`` starts the states in float64 (:attr:`Problem.double`).
 """
 
 from __future__ import annotations
@@ -53,6 +53,8 @@ class Collection(dict[str, Callable[..., Problem]]):
                     apply_episode(problem, values["episode"], generator)
                 if values.get("displacement"):
                     problem.use_displacement()
+                if values.get("double"):
+                    problem.double = True
                 # every scenario with a Newton reference takes `newton_krylov` (see that module)
                 if values.get("newton_krylov") not in (None, False):
                     from ..newton_krylov import attach

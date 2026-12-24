@@ -98,6 +98,48 @@ solves: `problem.reference_lineage()` counts it as `finished_direct`, and as `un
 above. Where a problem has several equilibria, the path, and so the end state, can differ. `preconditioner: learned` is a separate package. Write to
 hello@dimensionlab.org for access. Without it the option stops with that message.
 
+### Stiff sheets that bend without stretching: `nedo-sheet`
+
+NeDO moves every vertex by itself. A glass plate does not follow: it is about 10⁵ times stiffer
+in its plane than in bending, so any update that is not a pure bending motion raises the energy.
+`solver: {name: nedo-sheet}` (`frontier_nedo.sheet.SheetSolver`) is a learned solver for such
+sheets. Use Newton first: on the solar tracker, the case it was built for, a compiled Newton is
+faster and exact. The network earns its place where a sheet bends far; for small bends the fixed
+layers make the problem easy and constant steps do as well. An update has a learned part and two
+fixed layers:
+
+- **Network** (about 200,000 parameters). It reads the energy gradient on 30 smooth shapes, the
+  sheet's present bend on the same shapes and four dimensionless numbers (drive against plate
+  stiffness, span over chord, mesh divisions). It gives a positive compliance matrix between
+  the shapes, so the update goes downhill, and two step numbers for the in-plane correction.
+- **Fixed: the shapes.** Responses of a plate of unit stiffness, on a reference spring, to
+  smooth loads. They come from the mesh at rest. No solution of a load case enters them.
+- **Fixed: the turning layer.** It turns each triangle as the shapes turn it, keeps its present
+  stretch and puts the triangles together with one constant matrix (the inverse of the mesh's
+  Laplacian).
+
+There is no tangent of the problem, no line search and no inner iteration; the caller fixes the
+number of updates. Training minimises the energy after one update and reads no solutions.
+
+The scale of each shape comes from the plate's and the drive's stiffness, so the solver is told
+the material. Two controls show what the network adds to that:
+`frontier_nedo.sheet.ConstantSheetSolver` runs the same loop with constant steps, and
+`SmallDenseSheetSolver` is the classical alternative with the same shapes, a 30 x 30 stiffness
+matrix factorised once. Always report them next to the learned solver.
+
+Give a trained solver its ranges, `params: {limits: {drive_ratio: [low, high], aspect: ..., chord_nodes:
+..., load: high}}`. A sheet or load outside them raises `OutsideTraining` with the reason. Without
+`limits` nothing is checked, which is for training. `next_move(solver, problem, state)` gives the
+largest move one more update would make, a warning sign when the updates have not settled. The
+in-plane forces balance much later than the shape: look at `Report.passed` and `force_ratio`
+before you read stresses or reactions.
+
+A problem opts in with `Problem(sheet=SheetLevel(...))`: a flat rectangular sheet held along its
+mid-chord line, free to turn there, with springs along two edges. It needs the displacement form
+and a float64 state (scenario parameters `displacement: true` and `double: true`). ONNX export of
+this solver does not work yet. Results, with the cases where it fails and its speed against
+Newton, are in the README of `frontier-nedo-industrial` (solar tracker).
+
 ## Simulate your own meshes, CAD and robots
 
 A scene file defines a simulation from files instead of code: STL, OBJ, PLY, glTF, VTU/VTK,
@@ -172,6 +214,7 @@ Libraries used for scene input and their licences (no GPL or AGPL dependency):
 | Module | Contents |
 |---|---|
 | `solver.py`, `network.py` | `NeDO`, the learned update rule |
+| `sheet.py` | `SheetSolver`, the learned solver for stiff sheets, its fixed layers and two controls |
 | `problem.py` | `Problem`: implicit Euler over bodies, energy terms, controls, contact bounds |
 | `energy.py` | Neo-Hookean membranes and solids (`stable_lame` converts Young's modulus), anisotropic fabric, hinge bending, rods, springs and joints, enclosed gas, point loads, frame acceleration |
 | `contact.py` | Signed-distance obstacles (plane, sphere, capsule, box, tube) and vertex-triangle / segment-segment pair contact with friction |
