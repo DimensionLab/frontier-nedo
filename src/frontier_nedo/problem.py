@@ -776,6 +776,10 @@ class Problem(BaseProblem):
         else:
             for c in self.pair_contacts:
                 c.use_all_candidates(max_pairs)
+        for term in self.terms:
+            prepare = getattr(term, "prepare_export", None)
+            if prepare is not None:
+                prepare()
         self._export = True
 
     def use_pairs(self, pairs: Sequence[Sequence[torch.Tensor]]) -> None:

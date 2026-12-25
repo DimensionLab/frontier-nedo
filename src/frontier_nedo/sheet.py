@@ -39,12 +39,13 @@ the network itself runs in float32.
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 from typing import Any, cast
 
 import torch
-from frontier.solvers import Problem, Solver, State, Step
+from frontier.solvers import Guard, Problem, Solver, State, Step
 from torch import nn
 
 from .mesh import triangle_hinges
@@ -59,6 +60,13 @@ SHAPES = 1 + 6 * SPAN_ORDER - 1
 NUMBERS = 4
 #: the largest move of the shapes in one update, over the chord
 REACH = 0.1
+#: a step has settled when one more update would move no vertex by more (m). On 157 random
+#: solar trackers (10 updates, in and outside the ranges, README of frontier-nedo-industrial)
+#: this and the coupling test marked every shape more than 4 mm off; three unmarked ones were
+#: 1.1 to 3.9 mm off
+SETTLED = 1e-4
+#: averages with the inverse that take a mean turn to the nearest rotation (:func:`_rotation`)
+ROTATION_ROUNDS = 10
 
 
 @dataclass
@@ -93,6 +101,22 @@ def _assemble(cells: torch.Tensor, k: torch.Tensor, n: int) -> torch.Tensor:
     return torch.zeros(n, n, dtype=k.dtype, device=k.device).index_put(
         (rows, cols), k, accumulate=True
     )
+
+
+def _rotation(m: torch.Tensor) -> torch.Tensor:
+    """The rotation nearest to ``m`` (3, 3), by repeated averaging with its inverse transpose
+    (Higham's iteration, which converges quadratically): the orthogonal factor an SVD gives, in
+    operations an exported step has."""
+    x = m
+    for _ in range(ROTATION_ROUNDS):
+        a, b, c = x[0], x[1], x[2]
+        co = torch.stack((_cross(b, c), _cross(c, a), _cross(a, b)))  # det(x) x^-T
+        x = 0.5 * (x + co / (a * co[0]).sum())
+    return x
+
+
+def _cross(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    return a[[1, 2, 0]] * b[[2, 0, 1]] - a[[2, 0, 1]] * b[[1, 2, 0]]
 
 
 class SheetLayers:
@@ -191,7 +215,11 @@ class SheetLayers:
     def load(self, f: torch.Tensor) -> float:
         """Size of a load on the shapes: the largest coefficient the plate and drive would give
         each shape by itself, in plate thicknesses."""
-        return float((self.scale.square() * f).abs().max()) / self.thickness
+        return float(self.load_value(f))
+
+    def load_value(self, f: torch.Tensor) -> torch.Tensor:
+        """:meth:`load` as a 0-d tensor."""
+        return (self.scale.square() * f).abs().max() / self.thickness
 
     def numbers(self) -> torch.Tensor:
         """Drive against plate stiffness, span over chord, and the mesh's two numbers."""
@@ -255,8 +283,8 @@ class SheetLayers:
         turn, and that turn in place of the first shape, both as moves along the normal."""
         u = u.detach()
         turns = self._frames(u)[1] @ self.axes.transpose(1, 2)
-        a, _, b = torch.linalg.svd(torch.einsum("f,fij->ij", self.area, turns))
-        turn = a @ b  # the nearest rotation (the mean of moderate turns has no reflection)
+        mean = torch.einsum("f,fij->ij", self.area / self.area.sum(), turns)
+        turn = _rotation(mean)  # the mean of moderate turns has no reflection
         own = (self.rest + u) @ turn - self.rest  # rows: R^T x - X
         bend = self.shapes.T @ (own @ self.normal) / self.free.shape[0]
         whole = self.shapes[:, 0] @ (u @ self.normal) / self.free.shape[0]
@@ -319,9 +347,31 @@ def layers_of(problem: Problem) -> SheetLayers:
 class _SheetLoop(Solver):
     """The loop around the fixed layers; subclasses choose coefficients and step numbers."""
 
+    step_memory = True  # the memory is that of one step's iterates
+    exporting = False  # a deployed step checks its guards instead of raising here
+
     def start(self, problem: Problem, step: Step, x: torch.Tensor) -> SheetMemory:
         layers_of(problem)
-        return SheetMemory(None, x, torch.zeros_like(x))
+        return SheetMemory(None, x.detach().clone(), torch.zeros_like(x))
+
+    def for_export(self) -> Solver:
+        out = copy.copy(self)
+        out.exporting = True
+        return out
+
+    def guards(self, problem: Problem) -> list[Guard]:
+        return [Guard("next_move", "largest move of one more update (m)", 0.0, SETTLED, False)]
+
+    def guard_values(
+        self,
+        problem: Problem,
+        step: Step,
+        start_gradient: torch.Tensor,
+        gradient: torch.Tensor,
+        memory: SheetMemory,
+    ) -> dict[str, torch.Tensor]:
+        update, _ = self.propose(gradient, memory, problem, step)
+        return {"next_move": update.norm(dim=-1).max()}
 
     def coefficients(self, layers: SheetLayers, u: torch.Tensor, f: torch.Tensor) -> torch.Tensor:
         """Shape coefficients of the update at ``u`` from the pulled-back gradient ``f``."""
@@ -339,15 +389,15 @@ class _SheetLoop(Solver):
     ) -> tuple[torch.Tensor, tuple[Step, torch.Tensor, torch.Tensor]]:
         layers = layers_of(problem)
         new = memory.step is not step
-        u = (step.start if new else memory.u).detach().double()
+        if new and memory.step is not None:  # of an earlier step
+            memory = self.start(problem, step, step.start)
+        u = memory.u.detach().double()
         g = grad.detach().double()
         f = layers.pull(u, g)
-        if new:
+        if new and not self.exporting:
             self.check(layers, f)
         step_number, momentum = self.steps(layers)
-        relaxed = step_number * layers.relax(g)
-        if not new:
-            relaxed = relaxed + momentum * memory.relaxed
+        relaxed = step_number * layers.relax(g) + momentum * memory.relaxed
         update = layers.turn(u, layers.cut(self.coefficients(layers, u, f))) + relaxed
         if update.requires_grad:
             left = 0.5 * (layers.scale * f).square().sum()
@@ -364,6 +414,15 @@ class _SheetLoop(Solver):
     ) -> SheetMemory:
         step, u, relaxed = aux
         return SheetMemory(step, u + applied.detach(), relaxed)
+
+
+#: what each entry of :attr:`SheetSolver.limits` is
+LIMITS = {
+    "drive_ratio": "drive over plate stiffness",
+    "aspect": "span over chord",
+    "chord_nodes": "mesh nodes along the chord",
+    "load": "load in plate thicknesses",
+}
 
 
 class SheetSolver(_SheetLoop):
@@ -396,7 +455,34 @@ class SheetSolver(_SheetLoop):
     def config(self) -> dict[str, Any]:
         return {"width": self.width} | ({"limits": self.limits} if self.limits else {})
 
-    def check(self, layers: SheetLayers, f: torch.Tensor) -> None:
+    def range_of(self, key: str) -> tuple[float, float] | None:
+        """The trained range of ``key`` in :attr:`limits`, with its rounding, or None."""
+        limit = (self.limits or {}).get(key)
+        if limit is None:
+            return None
+        low, high = limit if isinstance(limit, list | tuple) else (0.0, limit)
+        return low * (1 - 1e-6), high * (1 + 1e-6)
+
+    def guards(self, problem: Problem) -> list[Guard]:
+        self.check(layers_of(problem))  # the sheet itself does not change from step to step
+        load = self.range_of("load")
+        own = [] if load is None else [Guard("load", LIMITS["load"], *load)]
+        return own + super().guards(problem)
+
+    def guard_values(
+        self,
+        problem: Problem,
+        step: Step,
+        start_gradient: torch.Tensor,
+        gradient: torch.Tensor,
+        memory: SheetMemory,
+    ) -> dict[str, torch.Tensor]:
+        layers = layers_of(problem)
+        f = layers.pull(step.start.double(), start_gradient.double())
+        found = super().guard_values(problem, step, start_gradient, gradient, memory)
+        return {"load": layers.load_value(f)} | found
+
+    def check(self, layers: SheetLayers, f: torch.Tensor | None = None) -> None:
         if not self.limits:
             return
         lv = layers.level
@@ -404,22 +490,17 @@ class SheetSolver(_SheetLoop):
             "drive_ratio": lv.drive * lv.chord / (lv.bending * lv.span),
             "aspect": lv.span / lv.chord,
             "chord_nodes": float(lv.grid.shape[0]),
-            "load": layers.load(f),
         }
-        names = {
-            "drive_ratio": "drive over plate stiffness",
-            "aspect": "span over chord",
-            "chord_nodes": "mesh nodes along the chord",
-            "load": "load in plate thicknesses",
-        }
+        if f is not None:
+            values["load"] = layers.load(f)
         found = []
         for key, value in values.items():
-            limit = self.limits.get(key)
+            limit = self.range_of(key)
             if limit is None:
                 continue
-            low, high = limit if isinstance(limit, list | tuple) else (0.0, limit)
-            if not low * (1 - 1e-6) <= value <= high * (1 + 1e-6):  # also true for NaN
-                found.append(f"{names[key]} {value:.3g} (trained on {low:.3g} to {high:.3g})")
+            low, high = limit
+            if not low <= value <= high:  # also true for NaN
+                found.append(f"{LIMITS[key]} {value:.3g} (trained on {low:.3g} to {high:.3g})")
         if found:
             raise OutsideTraining(
                 "the learned sheet solver was not trained for this case and is not used: "

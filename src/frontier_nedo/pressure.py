@@ -38,7 +38,9 @@ class PressureModel(Protocol):
 
     A model that needs the whole surface (a panel method, a field surrogate that reads the
     vertices) may also define ``pressure_on(shape, triangles, ctx) -> (F,)``;
-    :class:`SurfacePressureLoad` then calls that instead of ``pressure``.
+    :class:`SurfacePressureLoad` then calls that instead of ``pressure``. In an exported step a
+    model gets its controls as 0-d tensors and may use tensor operations only; one that needs
+    another form for that switches to it in ``prepare_export()``.
     """
 
     def pressure(
@@ -48,7 +50,7 @@ class PressureModel(Protocol):
         ...
 
 
-def _control_float(ctx: StepContext, key: str, default: float) -> Any:
+def control_value(ctx: StepContext, key: str, default: float) -> Any:
     """A scalar control as a float, or as the 0-d tensor it was given as (an exported step
     reads its controls as graph inputs)."""
     v = ctx.controls.get(key, default)
@@ -79,7 +81,7 @@ class FlatPlatePressure:
     def pressure(
         self, centroids: torch.Tensor, normals: torch.Tensor, ctx: StepContext
     ) -> torch.Tensor:
-        u = _control_float(ctx, "wind_speed", self.speed)
+        u = control_value(ctx, "wind_speed", self.speed)
         q = 0.5 * self.rho * u * u
         cos_n = normals @ self.wind.to(normals)  # = sin(alpha), signed
         return q * self.cd90 * cos_n.abs() * torch.sign(cos_n)
@@ -138,9 +140,18 @@ class SurfacePressureLoad:
     ) -> None:
         self.scene, self.triangles, self.model, self.follow = scene, triangles, model, follow
         self._cache: tuple[torch.Tensor, tuple[Any, ...], torch.Tensor] | None = None
+        self._frozen: tuple[StepContext, torch.Tensor] | None = None
         # the control holding a given face pressure (F,), set by the problem when the
         # pressure comes from outside (a deployed step, a co-simulation); None: the model
         self.field: str | None = None
+        self._export = False
+
+    def prepare_export(self) -> None:
+        """Compute the pressure from tensors only: no comparison with the last load shape."""
+        self._export = True
+        prepare = getattr(self.model, "prepare_export", None)
+        if prepare is not None:
+            prepare()
 
     def face_pressure(self, s: torch.Tensor, ctx: StepContext) -> torch.Tensor:
         """Net pressure per face (Pa) on load shape ``s``. The last result is reused while
@@ -150,6 +161,10 @@ class SurfacePressureLoad:
         given = ctx.controls.get(self.field) if self.field else None
         if isinstance(given, torch.Tensor):
             return given.to(s)
+        if self._export:  # one load shape per context, so each step computes its load once
+            if self._frozen is None or self._frozen[0] is not ctx:
+                self._frozen = (ctx, self._model_pressure(s, ctx))
+            return self._frozen[1]
         key = tuple(
             sorted((k, float(v)) for k, v in ctx.controls.items() if isinstance(v, int | float))
         )
@@ -157,14 +172,16 @@ class SurfacePressureLoad:
             shape, ckey, dp = self._cache
             if ckey == key and shape.shape == s.shape and torch.equal(shape, s.to(shape)):
                 return dp.to(s)
-        whole = getattr(self.model, "pressure_on", None)
-        if whole is not None:
-            dp = whole(s, self.triangles, ctx).detach()
-        else:
-            centroids, normals, _ = face_geometry(s, self.triangles)
-            dp = self.model.pressure(centroids, normals, ctx).detach()
+        dp = self._model_pressure(s, ctx)
         self._cache = (s.detach().clone(), key, dp)
         return dp
+
+    def _model_pressure(self, s: torch.Tensor, ctx: StepContext) -> torch.Tensor:
+        whole = getattr(self.model, "pressure_on", None)
+        if whole is not None:
+            return whole(s, self.triangles, ctx).detach()
+        centroids, normals, _ = face_geometry(s, self.triangles)
+        return self.model.pressure(centroids, normals, ctx).detach()
 
     def load_shape(self, x: torch.Tensor, ctx: StepContext) -> torch.Tensor:
         """Positions the load is frozen at. The control ``load_shape`` and ``x_prev`` are in
@@ -179,7 +196,7 @@ class SurfacePressureLoad:
         s = self.load_shape(x, ctx).detach()
         _, normals, area = face_geometry(s, self.triangles)
         dp = self.face_pressure(s, ctx)
-        ramp = _control_float(ctx, "load_scale", 1.0)
+        ramp = control_value(ctx, "load_scale", 1.0)
         f_face = (ramp * dp * area)[:, None] * normals / 3.0
         f = x.new_zeros(x.shape)
         for k in range(3):
@@ -191,7 +208,7 @@ class SurfacePressureLoad:
 
     def fields(self, x: torch.Tensor, ctx: StepContext) -> dict[str, torch.Tensor]:
         s = self.load_shape(x, ctx).detach()
-        dp = self.face_pressure(s, ctx) * _control_float(ctx, "load_scale", 1.0)
+        dp = self.face_pressure(s, ctx) * control_value(ctx, "load_scale", 1.0)
         return {"pressure": _per_vertex(self.scene, self.triangles, dp)}
 
 

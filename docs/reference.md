@@ -137,8 +137,9 @@ before you read stresses or reactions.
 
 A problem opts in with `Problem(sheet=SheetLevel(...))`: a flat rectangular sheet held along its
 mid-chord line, free to turn there, with springs along two edges. It needs the displacement form
-and a float64 state (scenario parameters `displacement: true` and `double: true`). ONNX export of
-this solver does not work yet. Results, with the cases where it fails and its speed against
+and a float64 state (scenario parameters `displacement: true` and `double: true`). It exports in
+step mode, with a fixed number of updates; the bundle refuses a load outside `limits` and warns
+when the updates have not settled. Results, with the cases where it fails and its speed against
 Newton, are in the README of `frontier-nedo-industrial` (solar tracker).
 
 ## Simulate your own meshes, CAD and robots

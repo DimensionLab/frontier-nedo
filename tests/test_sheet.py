@@ -217,3 +217,38 @@ def test_next_move_tells_settled_updates_from_others() -> None:
     assert next_move(control, p, early) > 1e-4 > 1e-5 > next_move(control, p, late)
     with pytest.raises(ValueError, match="sheet solver"):
         next_move(control, p, p.initial())
+
+
+def test_nearest_rotation_is_the_svd_one() -> None:
+    from frontier_nedo.sheet import _rotation
+
+    gen = torch.Generator().manual_seed(0)
+    q = torch.linalg.qr(torch.randn(3, 3, dtype=torch.float64, generator=gen))[0]
+    q = q * torch.sign(torch.linalg.det(q))
+    stretch = torch.diag(torch.tensor([1.0, 0.6, 0.05], dtype=torch.float64))
+    for m in (q, q @ stretch, 0.9 * torch.eye(3, dtype=torch.float64) + 0.02 * q):
+        a, _, b = torch.linalg.svd(m)
+        torch.testing.assert_close(_rotation(m), a @ b, rtol=0, atol=1e-13)
+
+
+def test_a_deployed_step_checks_instead_of_raising() -> None:
+    p = table()
+    at, step = layers_of(p), p.begin(p.initial())
+    grad = p.gradient(step.start, step)
+    load = at.load(at.pull(step.start, grad))
+    solver = SheetSolver(32, {"aspect": [1.0, 4.0], "load": 0.5 * load})
+    guards = {g.name: g for g in solver.guards(p)}
+    assert guards["load"].refuse and not guards["next_move"].refuse
+    exported = solver.for_export()
+    memory = exported.start(p, step, step.start)
+    with pytest.raises(OutsideTraining):
+        solver.propose(grad, memory, p, step)
+    update, aux = exported.propose(grad, memory, p, step)
+    memory = exported.remember(memory, grad, update, update, aux)
+    values = exported.guard_values(p, step, grad, p.gradient(memory.u, step), memory)
+    assert float(values["load"]) == pytest.approx(load) and load > guards["load"].high
+    after = dataclasses.replace(p.end(step, memory.u), memory=memory)
+    assert float(values["next_move"]) == pytest.approx(next_move(exported, p, after))
+    # a sheet the network was not trained for has no deployed step at all
+    with pytest.raises(OutsideTraining, match="span over chord"):
+        SheetSolver(32, {"aspect": [2.0, 4.0]}).guards(p)
