@@ -45,7 +45,8 @@ def _newton() -> Any:
     except ImportError as exc:
         raise SceneError(
             "articulated assemblies are read by NVIDIA Newton: "
-            "pip install 'frontier-nedo[articulated]'"
+            "pip install 'frontier-nedo[articulated]', or for a run on a rented machine "
+            "`frontier run ... --on cloud --extra articulated`"
         ) from exc
     warp.config.quiet = True
     return newton
